@@ -233,7 +233,9 @@ System.out.println("Render mode: DARK / HIGH-CONTRAST");</pre>
                         <div class="doc-section" style="margin-bottom: 2rem;">
                             <h3 style="margin-bottom: 1rem; color: var(--primary);">Endpoint</h3>
                             <div class="code-block">
-                                <code>GET /v1/auth/{apikey}?uid={uid}&password={password}</code>
+                                <code>GET /v1/auth/{apikey}?uid={uid}&password={password}</code><br>
+                                <code>GET /v1/auth/{apikey}?access_token={access_token}</code><br>
+                                <code>GET /token or /api/get_jwt (requires X-API-Key)</code>
                             </div>
                         </div>
 
@@ -272,7 +274,12 @@ System.out.println("Render mode: DARK / HIGH-CONTRAST");</pre>
                                     <tr>
                                         <td style="padding: 1rem; font-family: var(--font-mono);">password</td>
                                         <td style="padding: 1rem;">String</td>
-                                        <td style="padding: 1rem; color: var(--text-secondary);">Guest Password</td>
+                                        <td style="padding: 1rem; color: var(--text-secondary);">Guest Password (use with uid)</td>
+                                    </tr>
+                                    <tr>
+                                        <td style="padding: 1rem; font-family: var(--font-mono);">access_token</td>
+                                        <td style="padding: 1rem;">String</td>
+                                        <td style="padding: 1rem; color: var(--text-secondary);">Existing Garena access token; alternative to uid/password</td>
                                     </tr>
                                 </tbody>
                             </table>

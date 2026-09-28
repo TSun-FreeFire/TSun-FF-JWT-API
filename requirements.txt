@@ -1,8 +1,9 @@
 flask
 httpx
-protobuf
+protobuf>=6.30,<7
 pycryptodome
 gunicorn
 gevent
 python-dotenv
 psycopg2-binary
+pytest
