@@ -1,3 +1,9 @@
+@ -1,3 +1,12 @@
 .claude/
 .env
 .kilo/kilo.jsonc
+
+# Generated Python and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
