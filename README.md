@@ -1,130 +1,162 @@
-# FreeFire JWT API — OB55
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&height=180&section=header&text=FreeFire%20JWT%20API&fontSize=45&fontAlignY=35&animation=twinkling&fontColor=fff"/>
+</p>
 
-A Flask API for the Free Fire OB55 login handshake. It obtains a Garena guest access token, builds the OB55 `GameData` protobuf from the supplied template, encrypts it with AES-CBC, sends `MajorLogin`, and parses the `Lokesh` protobuf response.
+<p align="center">
+  <a href="#"><img src="https://img.shields.io/badge/Flask-2.0+-black?style=for-the-badge&logo=flask"></a>
+  <a href="#"><img src="https://img.shields.io/badge/Python-3.10+-blue?style=for-the-badge&logo=python"></a>
+  <a href="#"><img src="https://img.shields.io/github/license/tsunstudio/freefire-bancheck?style=for-the-badge&color=purple"></a>
+  <a href="#"><img src="https://komarev.com/ghpvc/?username=tsunstudio-bancheck&label=Views&style=for-the-badge&color=brightgreen"></a>
+</p>
 
-## Features
+---
 
-- OB55 `GameData` and `Lokesh` protobuf support
-- Template-backed security/device fields from `template_gamedata.bin`
-- AES-CBC encrypted MajorLogin requests
-- UID/password and existing access-token flows
-- Backward-compatible `/v1/auth/<api-key>` endpoint
-- Protected `/token` and `/api/get_jwt` compatibility endpoints
-- PostgreSQL API-key creation, listing, expiry, and revocation
-- Bounded in-memory caching with one-way cache keys
-- Sanitized client errors; credentials, access tokens, and JWTs are not logged
-- Gunicorn, Docker, and Vercel-compatible Flask deployment
+<p align="center">
 
-## API
+A lightweight, asynchronous Flask-based API that emulates Free Fire’s login process to return account ***JWT Token*** in real-time.  
+Built using **Protobuf**, **AES encryption**, and **async HTTPX** for maximum accuracy and performance.
+</p>
 
-### Legacy-compatible endpoint
+---
 
-```text
-GET /v1/auth/{api_key}?uid={uid}&password={password}
-GET /v1/auth/{api_key}?access_token={access_token}
+<div align="center">
+
+## 🚀 Features
+</div>
+
+✅ AES-Encrypted Login Request  
+✅ Protobuf Parsing (LoginRes)  
+✅ Region, Token, and Ban Info Extraction  
+✅ Fast Async I/O with `httpx`  
+✅ Built-in API Key Security  
+✅ Clean JSON Response  
+
+---
+<div align="center">
+
+## 🧠 How It Works
+</div>
+
+This API simulates the Free Fire login handshake by:
+1. Requesting a Garena OAuth token using provided credentials.
+2. Building an encrypted protobuf payload.
+3. Sending the payload to the official Garena login server.
+4. Decoding and returning the structured response as JSON.
+
+---
+
+## 📂 Folder Structure
+
 ```
 
-The master API key or an active PostgreSQL-issued key is required in the path. A successful response includes the legacy fields `accountId`, `serverUrl`, `accessToken`, and `token`, plus OB55 metadata.
+📦 FreeFire-JWT-API
+┣ 📜 app.py
+┣ 📜 FreeFire.proto
+┣ 📜 requirements.txt
+┗ 📜 README.md
 
-### OB55 compatibility endpoint
+````
 
-```text
-GET /token?uid={uid}&password={password}
-GET /token?access_token={access_token}
-```
+---
 
-Send the API key in a header:
+## ⚙️ Installation
 
-```text
-X-API-Key: <your-api-key>
-```
+### Step 1 — Clone Repository
+```bash
+git clone https://github.com/TSun-FreeFire/TSun-FF-JWT-API.git
+cd TSun-FF-JWT-API
+````
 
-### External caller compatibility
-
-```text
-GET /api/get_jwt?guest_uid={uid}&guest_password={password}
-GET /api/get_jwt?access_token={access_token}
-```
-
-This endpoint also requires `X-API-Key` and returns:
-
-```json
-{
-  "success": true,
-  "BearerAuth": "<jwt>"
-}
-```
-
-### Admin endpoints
-
-All admin endpoints are `POST` and require the `X-Admin-Key` header:
-
-```text
-POST /v1/admin/create-key?duration=1|3|7|30
-POST /v1/admin/list-keys
-POST /v1/admin/revoke-key?key=<api-key>
-```
-
-Admin request failures return generic messages and never expose database exception details.
-
-## Configuration
-
-Required environment variables:
-
-```text
-VALID_API_KEY=<master API key>
-ADMIN_KEY=<admin secret>
-DATABASE_URL=<PostgreSQL connection URL>
-```
-
-Optional variables:
-
-```text
-RELEASEVERSION=OB55
-MAJOR_LOGIN_URL=https://loginbp.ppmainecoonghj.com
-TOKEN_GRANT_URL=https://100067.connect.garena.com/oauth/guest/token/grant
-TOKEN_INSPECT_URL=https://100067.connect.garena.com/oauth/token/inspect
-UPSTREAM_TIMEOUT=15
-TOKEN_CACHE_TTL=25200
-TOKEN_CACHE_ENABLED=1
-CONFIG_URL=<optional JSON runtime configuration URL>
-PORT=5000
-```
-
-`CONFIG_URL`, when set, may provide `RELEASEVERSION` and `MAJOR_LOGIN_URL`. Keep it under your control and serve it over HTTPS.
-
-## Local setup
+### Step 2 — Install Dependencies
 
 ```bash
-python -m venv .venv
-.venv/Scripts/activate       # Windows
-# source .venv/bin/activate  # Linux/macOS
-pip install -r requirements.txt
-python -m pytest -q
+pip install flask httpx pycryptodome protobuf
+```
+
+### Step 3 — Run Server
+
+```bash
 python app.py
 ```
 
-The Docker/Gunicorn deployment listens on the port configured by `gunicorn.conf.py` (8077 in the included deployment files). The direct development server defaults to port 5000.
+---
 
-## Repository files
+## 🔑 Endpoint
 
-```text
-app.py                 Flask API and OB55 client
-my_pb2.py              OB55 GameData protobuf module
-output_pb2.py          OB55 Lokesh response protobuf module
-template_gamedata.bin   OB55 request template
-requirements.txt       Runtime and test dependencies
-tests/test_app.py      Mocked protocol and route regression tests
+### **GET /v1/auth/{apikey}?uid={uid}&password={password}**
+
+**Example Request:**
+
+```
+http://127.0.0.1:5000/v1/auth/tsun?uid=12345678&password=754NCUB3ZYJNAX1OI24B
 ```
 
-## Security notes
+**Example Response:**
 
-- Never put Garena credentials, API keys, or access tokens in source control.
-- Use HTTPS at the reverse proxy in production.
-- The compatibility endpoints intentionally require `X-API-Key`; the unauthenticated reference behavior is not enabled.
-- The cache uses SHA-256 digests rather than raw credentials as keys and only caches responses containing a token.
-- Live Garena requests are not made by the test suite; test network behavior with mocks.
+```json
+{
+  "accessToken": "f9596a1377d3daf61a",
+  "accountId": "1234567897",
+  "agoraEnvironment": "live",
+  "ipRegion": "PK",
+  "lockRegion": "PK",
+  "notiRegion": "SG",
+  "serverUrl": "https://clientbp.ggpolarbear.com",
+  "token": "eyJhbGciOiJIUzI1NiIsInN2ciI6IjEiLCJ0eXAiOiJ"
+}
+```
 
-## License
+**Error Responses:**
 
-MIT License. See the repository history for attribution.
+```json
+{
+  "error": "Error parsing message with type 'LoginRes'"
+}
+```
+
+```json
+{
+  "error": "Invalid format. Use uid={uid}&password={password}"
+}
+```
+
+---
+
+## 🧩 Environment Variables (Optional)
+
+You can modify the following in `app.py`:
+
+```python
+VALID_API_KEY = "tsun"  #Line:33
+RELEASEVERSION = "OB55" #Line:32
+```
+
+---
+
+## 🛡️ Security Notes
+
+* API key check prevents unauthorized access.
+* Use in a secure environment only (localhost or private server).
+* Do **not** expose Garena credentials publicly.
+
+---
+
+## 🌍 Author
+
+**Developed By:** [༯𝙎ค૯𝙀𝘿✘🫀](https://github.com/saeedx302)
+
+**Team:** [TSun FreeFire](https://github.com/TSun-FreeFire)
+
+---
+
+## 📜 License
+
+This project is licensed under the **MIT License** — feel free to modify and share with credit.
+
+---
+
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&height=120&section=footer"/>
+</p>
+
+---
