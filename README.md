@@ -27,6 +27,7 @@ Built using **Protobuf**, **AES encryption**, and **async HTTPX** for maximum ac
 ✅ AES-Encrypted Login Request  
 ✅ Protobuf Parsing (LoginRes)  
 ✅ Region, Token, and Ban Info Extraction  
+✅ Best-effort in-game nickname enrichment via GetLoginData
 ✅ Fast Async I/O with `httpx`  
 ✅ Built-in API Key Security  
 ✅ Clean JSON Response  
@@ -97,6 +98,7 @@ http://127.0.0.1:5000/v1/auth/tsun?uid=12345678&password=754NCUB3ZYJNAX1OI24B
 {
   "accessToken": "f9596a1377d3daf61a",
   "accountId": "1234567897",
+  "name": "PlayerName",
   "agoraEnvironment": "live",
   "ipRegion": "PK",
   "lockRegion": "PK",

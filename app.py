@@ -8,20 +8,34 @@ import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar, cast
 
 import httpx
 import psycopg2
 from Crypto.Cipher import AES
 from flask import Flask, jsonify, render_template, request
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import DecodeError
 from dotenv import load_dotenv
 
 import my_pb2
-import output_pb2
+import enzoxtsun_pb2
 
 load_dotenv()
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+
+
+class UpstreamTimeoutError(RuntimeError):
+    pass
+
+
+class UpstreamRequestError(RuntimeError):
+    pass
+
+
+class InvalidMajorLoginResponse(RuntimeError):
+    pass
+
 
 # === Configuration ===
 MAIN_KEY = base64.b64decode(
@@ -46,6 +60,7 @@ TOKEN_INSPECT_URL = os.environ.get(
 )
 CONFIG_URL = os.environ.get("CONFIG_URL")
 REQUEST_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "15"))
+T = TypeVar("T")
 CACHE_TTL = int(os.environ.get("TOKEN_CACHE_TTL", "25200"))
 CACHE_ENABLED = os.environ.get("TOKEN_CACHE_ENABLED", "1").lower() not in {
     "0",
@@ -66,9 +81,15 @@ def _load_remote_config() -> None:
         config = response.json()
     except (httpx.HTTPError, json.JSONDecodeError) as exc:
         raise RuntimeError("Failed to load runtime configuration") from exc
+    if not isinstance(config, dict):
+        return
 
-    RELEASEVERSION = config.get("RELEASEVERSION", RELEASEVERSION)
-    MAJOR_LOGIN_URL = config.get("MAJOR_LOGIN_URL", MAJOR_LOGIN_URL).rstrip("/")
+    release_version = config.get("RELEASEVERSION")
+    if isinstance(release_version, str):
+        RELEASEVERSION = release_version
+    major_login_url = config.get("MAJOR_LOGIN_URL")
+    if isinstance(major_login_url, str):
+        MAJOR_LOGIN_URL = major_login_url.rstrip("/")
 
 
 _load_remote_config()
@@ -95,7 +116,7 @@ def _load_template() -> bytes:
     try:
         with open(TEMPLATE_FILE, "rb") as template_handle:
             template = template_handle.read()
-        message = my_pb2.GameData()
+        message = cast(Any, getattr(my_pb2, "GameData"))()
         message.ParseFromString(template)
     except (OSError, ValueError) as exc:
         raise RuntimeError("Invalid or missing OB55 template_gamedata.bin") from exc
@@ -135,7 +156,7 @@ def _cache_set(key: str, value: dict[str, Any]) -> None:
 
 # === Database and API-key validation ===
 
-def get_db_connection():
+def get_db_connection() -> psycopg2.extensions.connection:
     return psycopg2.connect(DATABASE_URL)
 
 
@@ -192,9 +213,11 @@ def validate_api_key(apikey: str | None) -> tuple[dict[str, str] | None, int | N
     return None, None
 
 
-def _require_header_api_key():
+def _require_header_api_key() -> tuple[Any, int] | None:
     error, status = validate_api_key(request.headers.get("X-API-Key"))
-    return (jsonify(error), status) if error else None
+    if error is not None:
+        return jsonify(error), status or 500
+    return None
 
 
 # === OB55 protocol ===
@@ -210,11 +233,19 @@ def aes_encrypt(data: bytes) -> bytes:
 
 
 def build_login_request(open_id: str, access_token: str) -> bytes:
-    message = my_pb2.GameData()
+    message = cast(Any, getattr(my_pb2, "GameData"))()
     message.ParseFromString(RAW_TEMPLATE)
     message.open_id = open_id
     message.access_token = access_token
     return message.SerializeToString()
+
+
+def _raise_upstream_error(exc: Exception) -> None:
+    if isinstance(exc, httpx.TimeoutException):
+        raise UpstreamTimeoutError from exc
+    if isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError)):
+        raise UpstreamRequestError from exc
+    raise UpstreamRequestError from exc
 
 
 async def get_access_token(uid: str, password: str) -> tuple[str | None, str | None]:
@@ -229,16 +260,25 @@ async def get_access_token(uid: str, password: str) -> tuple[str | None, str | N
         "password": str(password),
         "response_type": "token",
         "client_type": "2",
-        "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
+        "client_secret": os.environ.get("CLIENT_SECRET", "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"),
         "client_id": "100067",
         "app_id": "100067",
     }
     timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(TOKEN_GRANT_URL, data=data, headers=headers)
-        response.raise_for_status()
-        result = response.json()
-    return result.get("access_token"), result.get("open_id")
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(TOKEN_GRANT_URL, data=data, headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError) as exc:
+        _raise_upstream_error(exc)
+    result = payload if isinstance(payload, dict) else {}
+    access_token = result.get("access_token")
+    open_id = result.get("open_id")
+    return (
+        access_token if isinstance(access_token, str) else None,
+        open_id if isinstance(open_id, str) else None,
+    )
 
 
 async def inspect_access_token(access_token: str) -> dict[str, Any] | None:
@@ -247,27 +287,124 @@ async def inspect_access_token(access_token: str) -> dict[str, Any] | None:
         "Connection": "close",
     }
     timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.get(
-            TOKEN_INSPECT_URL,
-            params={"app_id": "100067", "token": access_token},
-            headers=headers,
-        )
-        response.raise_for_status()
-        result = response.json()
-    return result if result.get("open_id") else None
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                TOKEN_INSPECT_URL,
+                params={"app_id": "100067", "token": access_token},
+                headers=headers,
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError) as exc:
+        _raise_upstream_error(exc)
+    result = payload if isinstance(payload, dict) else {}
+    open_id = result.get("open_id")
+    return result if isinstance(open_id, str) and open_id else None
+
+
+def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while offset < len(data) and shift <= 63:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, offset
+        shift += 7
+    raise InvalidMajorLoginResponse
+
+
+def _parse_wire_fields(data: bytes, depth: int = 0) -> list[tuple[int, int, bytes | int]]:
+    if depth > 8 or len(data) > 2_000_000:
+        raise InvalidMajorLoginResponse
+    fields: list[tuple[int, int, bytes | int]] = []
+    offset = 0
+    while offset < len(data):
+        tag, offset = _read_varint(data, offset)
+        field_number, wire_type = tag >> 3, tag & 7
+        if not field_number:
+            raise InvalidMajorLoginResponse
+        if wire_type == 0:
+            value, offset = _read_varint(data, offset)
+        elif wire_type == 2:
+            length, offset = _read_varint(data, offset)
+            if length > 1_000_000 or offset + length > len(data):
+                raise InvalidMajorLoginResponse
+            value = data[offset : offset + length]
+            offset += length
+        else:
+            raise InvalidMajorLoginResponse
+        fields.append((field_number, wire_type, value))
+    return fields
+
+
+def _extract_get_login_nickname(content: bytes) -> str | None:
+    """Parse the known GetLoginDataRes.nickname field (protobuf field 4)."""
+    for offset in range(min(128, len(content))):
+        message = enzoxtsun_pb2.GetLoginDataRes()
+        try:
+            message.ParseFromString(content[offset:])
+        except DecodeError:
+            continue
+        if message.nickname and len(message.nickname) <= 128:
+            return message.nickname.strip() or None
+    return None
+
+
+async def _fetch_login_data_nickname(
+    encrypted_data: bytes, location: str | None, major_token: str | None
+) -> str | None:
+    if not location or not major_token:
+        return None
+    headers = {
+        "User-Agent": USERAGENT,
+        "Connection": "Keep-Alive",
+        "Accept-Encoding": "deflate, gzip",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-GA-SV": os.environ.get("X_GA_SV", "1790603268"),
+        "X-Unity-Version": "2018.4.12f1",
+        "X-GA": "v1 1",
+        "ReleaseVersion": RELEASEVERSION,
+        "Authorization": f"Bearer {major_token}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT)) as client:
+            response = await client.post(
+                f"{location.rstrip('/')}/GetLoginData",
+                content=encrypted_data,
+                headers=headers,
+            )
+            response.raise_for_status()
+        if not response.content:
+            return None
+        return _extract_get_login_nickname(response.content)
+    except (httpx.TimeoutException, httpx.RequestError, httpx.HTTPStatusError, InvalidMajorLoginResponse):
+        app.logger.warning("GetLoginData nickname enrichment failed")
+        return None
 
 
 def _parse_major_login_response(content: bytes) -> dict[str, Any]:
-    message = output_pb2.Lokesh()
-    try:
-        message.ParseFromString(content)
-    except Exception:
-        marker = content.find(b"\x12\x02")
-        if marker < 0:
-            raise ValueError("Invalid OB55 MajorLogin protobuf response")
-        message.ParseFromString(content[marker:])
-    return MessageToDict(message, preserving_proto_field_name=True)
+    """Parse the MajorLoginRes schema, tolerating a bounded transport prefix."""
+    for offset in range(min(128, len(content))):
+        message = enzoxtsun_pb2.MajorLoginRes()
+        try:
+            message.ParseFromString(content[offset:])
+        except DecodeError:
+            continue
+        if not message.token or not message.account_id:
+            continue
+        return {
+            "account_id": str(message.account_id),
+            "region": message.region,
+            "token": message.token,
+            "location": message.url,
+            "server_time": message.server_time,
+            "aes_ak": message.aes_ak,
+            "iv_i": message.iv_i,
+        }
+    raise InvalidMajorLoginResponse
 
 
 async def send_major_login(open_id: str, access_token: str) -> dict[str, Any]:
@@ -284,30 +421,72 @@ async def send_major_login(open_id: str, access_token: str) -> dict[str, Any]:
         "ReleaseVersion": RELEASEVERSION,
     }
     timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
-            f"{MAJOR_LOGIN_URL}/MajorLogin",
-            content=encrypted_data,
-            headers=headers,
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{MAJOR_LOGIN_URL}/MajorLogin",
+                content=encrypted_data,
+                headers=headers,
+            )
+            response.raise_for_status()
+    except httpx.TimeoutException as exc:
+        raise UpstreamTimeoutError from exc
+    except httpx.HTTPStatusError as exc:
+        app.logger.warning(
+            "MajorLogin upstream returned HTTP %s (content_type=%s, bytes=%d)",
+            exc.response.status_code,
+            exc.response.headers.get("content-type", "unknown"),
+            len(exc.response.content),
         )
-        response.raise_for_status()
-    return _parse_major_login_response(response.content)
+        raise UpstreamRequestError from exc
+    except httpx.RequestError as exc:
+        raise UpstreamRequestError from exc
+
+    content_type = response.headers.get("content-type", "unknown")
+    content = response.content
+    if not content:
+        app.logger.warning("MajorLogin upstream returned an empty response (content_type=%s)", content_type)
+        raise InvalidMajorLoginResponse
+    try:
+        result = _parse_major_login_response(content)
+        nickname = await _fetch_login_data_nickname(
+            encrypted_data,
+            result.get("location") if isinstance(result.get("location"), str) else None,
+            result.get("token") if isinstance(result.get("token"), str) else None,
+        )
+        if nickname:
+            result["name"] = nickname
+        return result
+    except InvalidMajorLoginResponse:
+        app.logger.warning(
+            "MajorLogin response was not valid protobuf (status=%s, content_type=%s, bytes=%d)",
+            response.status_code,
+            content_type,
+            len(content),
+        )
+        raise
 
 
 def _normalize_result(
     result: dict[str, Any], access_token: str, uid: str | None = None
 ) -> dict[str, Any]:
     token = result.get("token")
+    account_id = result.get("account_id")
+    name = result.get("name")
+    if not isinstance(name, str) or not name.strip():
+        name = f"Player_{account_id}" if account_id else None
+    region = result.get("region", "N/A")
     return {
-        "accountId": result.get("account_id"),
+        "accountId": account_id,
+        "name": name,
         "agoraEnvironment": result.get("agora_environment"),
-        "ipRegion": result.get("region"),
-        "lockRegion": result.get("region"),
-        "notiRegion": result.get("region"),
+        "ipRegion": result.get("ip_region", region),
+        "lockRegion": result.get("lock_region", region),
+        "notiRegion": result.get("noti_region", region),
         "serverUrl": result.get("location"),
         "accessToken": access_token,
         "token": token,
-        "region": result.get("region", "N/A"),
+        "region": region,
         "status": result.get("status", "N/A"),
         "uid": uid,
     }
@@ -330,11 +509,13 @@ async def generate_from_access_token(access_token: str) -> dict[str, Any]:
     return _normalize_result(result, access_token, str(token_data.get("uid", "")))
 
 
-def _run(coroutine):
+def _run(coroutine: Awaitable[T]) -> T:
     return asyncio.run(coroutine)
 
 
-def _token_response(access_token: str | None, uid: str | None, password: str | None):
+def _token_response(
+    access_token: str | None, uid: str | None, password: str | None
+) -> dict[str, Any]:
     if access_token:
         key = _cache_key("access", access_token)
         cached = _cache_get(key)
@@ -356,6 +537,11 @@ def _token_response(access_token: str | None, uid: str | None, password: str | N
 
 
 # === Flask app and routes ===
+def _request_json_object() -> dict[str, Any]:
+    payload = request.get_json(silent=True)
+    return payload if isinstance(payload, dict) else {}
+
+
 app = Flask(__name__)
 
 
@@ -365,10 +551,10 @@ def index():
 
 
 @app.route("/v1/auth/<string:apikey>", methods=["GET"])
-def auth_route(apikey):
+def auth_route(apikey: str) -> Any:
     error, status = validate_api_key(apikey)
-    if error:
-        return jsonify(error), status
+    if error is not None:
+        return jsonify(error), status or 500
 
     uid = request.args.get("uid")
     password = request.args.get("password")
@@ -380,6 +566,14 @@ def auth_route(apikey):
 
     try:
         return jsonify(_token_response(access_token, uid, password))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except UpstreamTimeoutError:
+        app.logger.warning("OB55 JWT generation timed out")
+        return jsonify({"error": "Upstream service timed out."}), 504
+    except (UpstreamRequestError, InvalidMajorLoginResponse):
+        app.logger.warning("OB55 JWT generation received an invalid upstream response")
+        return jsonify({"error": "Upstream login response was invalid."}), 502
     except Exception:
         app.logger.exception("OB55 JWT generation failed")
         return jsonify({"error": "Token generation failed."}), 502
@@ -400,6 +594,10 @@ def get_responses():
         return jsonify(response)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except UpstreamTimeoutError:
+        return jsonify({"error": "Upstream service timed out."}), 504
+    except (UpstreamRequestError, InvalidMajorLoginResponse):
+        return jsonify({"error": "Upstream login response was invalid."}), 502
     except Exception:
         app.logger.exception("OB55 compatibility request failed")
         return jsonify({"error": "Token generation failed."}), 502
@@ -414,6 +612,10 @@ def get_jwt_compatibility():
     access_token = request.args.get("access_token")
     uid = request.args.get("guest_uid")
     password = request.args.get("guest_password")
+    if access_token and (uid or password):
+        return jsonify(
+            {"success": False, "message": "Provide access_token or guest credentials, not both."}
+        ), 400
     if not access_token and (not uid or not password):
         return jsonify(
             {"success": False, "message": "missing access_token (or guest_uid + guest_password)"}
@@ -427,6 +629,10 @@ def get_jwt_compatibility():
         return jsonify({"success": True, "BearerAuth": response["token"]})
     except ValueError:
         return jsonify({"success": False, "error": "INVALID_TOKEN"}), 400
+    except UpstreamTimeoutError:
+        return jsonify({"success": False, "message": "Upstream service timed out."}), 504
+    except (UpstreamRequestError, InvalidMajorLoginResponse):
+        return jsonify({"success": False, "message": "Upstream login response was invalid."}), 502
     except Exception:
         app.logger.exception("OB55 compatibility request failed")
         return jsonify({"success": False, "message": "Token generation failed."}), 502
@@ -442,9 +648,10 @@ def create_key():
     if not _admin_authorized():
         return jsonify({"error": "Unauthorized admin access."}), 401
     try:
-        duration_str = request.args.get("duration") or (
-            request.json.get("duration") if request.is_json else None
-        )
+        payload = _request_json_object() if request.is_json else {}
+        duration_str = request.args.get("duration") or payload.get("duration")
+        if isinstance(duration_str, bool) or not isinstance(duration_str, (str, int)):
+            raise ValueError
         duration = int(duration_str)
     except (TypeError, ValueError):
         return jsonify({"error": "Invalid duration. Must be an integer representing days."}), 400
@@ -514,9 +721,8 @@ def list_keys():
 def revoke_key():
     if not _admin_authorized():
         return jsonify({"error": "Unauthorized admin access."}), 401
-    target_key = request.args.get("key") or (
-        request.json.get("key") if request.is_json else None
-    )
+    payload = _request_json_object() if request.is_json else {}
+    target_key = request.args.get("key") or payload.get("key")
     if not target_key:
         return jsonify({"error": "Missing key to revoke."}), 400
 
