@@ -1,0 +1,57 @@
+{
+  // Cloudflare Containers deployment for the TSun FF JWT API.
+  // Deploy with:  npx wrangler deploy
+  // Requires the Workers Paid plan ($5/month) because Containers are not
+  // available on the Workers Free plan.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "tsun-ff-jwt-api",
+  "main": "cloudflare/worker.js",
+  "upload_source_maps": true,
+  // Set this to today's date when you first deploy.
+  "compatibility_date": "2026-10-13",
+  "observability": {
+    "enabled": true
+  },
+
+  "containers": [
+    {
+      "class_name": "Backend",
+      // Wrangler builds and pushes this Dockerfile, then rolls the new image
+      // out across running instances on every `wrangler deploy`.
+      "image": "./Dockerfile",
+      // "basic" = 1/4 vCPU, 1 GiB RAM, 4 GB disk. Step up to "standard-1"
+      // (1/2 vCPU, 4 GiB) if you raise WEB_CONCURRENCY.
+      "instance_type": "basic",
+      "max_instances": 3
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BACKEND",
+        "class_name": "Backend"
+      }
+    ]
+  },
+
+  "exports": {
+    "Backend": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+
+  "vars": {
+    // How many container instances to spread requests over. 1 keeps the
+    // in-process token cache and the warm container working in your favour;
+    // raise it only if a single instance saturates.
+    "CONTAINER_POOL_SIZE": "1",
+    // Keep the container warm between bursts (milliseconds). Higher = fewer
+    // cold starts, more billable container time.
+    "CONTAINER_IDLE_TIMEOUT_MS": "1800000",
+    // gunicorn worker processes inside the container. Sized for 1/4 vCPU.
+    "WEB_CONCURRENCY": "2",
+    "WEB_THREADS": "8"
+  }
+}

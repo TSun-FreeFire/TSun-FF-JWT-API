@@ -4,6 +4,10 @@ protobuf>=6.30,<7
 pycryptodome
 gunicorn
 gevent
+# gunicorn's gevent worker imports packaging but does not declare it; it is only
+# present today via pytest. Pin it so WORKER_CLASS=gevent keeps working if the
+# test dependency is ever dropped.
+packaging
 python-dotenv
 psycopg2-binary
 pytest

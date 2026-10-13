@@ -14,3 +14,7 @@ setup-domain-in-vps.sh
 docker-compose.yml
 vercel.json
 *.md
+cloudflare
+wrangler.jsonc
+node_modules
+.wrangler

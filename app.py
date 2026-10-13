@@ -364,6 +364,12 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/healthz")
+def healthz():
+    """Cheap liveness/readiness probe used by the container runtime."""
+    return jsonify({"status": "ok"})
+
+
 @app.route("/v1/auth/<string:apikey>", methods=["GET"])
 def auth_route(apikey):
     error, status = validate_api_key(apikey)
