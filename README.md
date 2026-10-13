@@ -141,6 +141,22 @@ RELEASEVERSION = "OB55" #Line:32
 
 ---
 
+---
+
+<div align="center">
+
+## ☁️ Deployment
+</div>
+
+Runs on **Vercel** as-is via `vercel.json`.
+
+To run the same Docker image on **Cloudflare**, see **[CLOUDFLARE.md](CLOUDFLARE.md)**.
+That file explains why Cloudflare Workers/Pages cannot run this app unchanged, and
+ships a working **Cloudflare Containers** setup (`wrangler.jsonc` +
+`cloudflare/worker.js`) that needs no rewrite of the Flask code.
+
+---
+
 ## 🌍 Author
 
 **Developed By:** [༯𝙎ค૯𝙀𝘿✘🫀](https://github.com/saeedx302)
