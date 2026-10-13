@@ -145,6 +145,33 @@ npx wrangler containers images list   # pushed images
 npx wrangler tail                     # live logs (Worker + container)
 ```
 
+### 4.6 If a dashboard asks for a "Build command"
+
+**There isn't one — leave it empty.**
+
+This project has no build step: there is no `package.json`, no bundler and no
+compile stage. The only "build" is installing `requirements.txt`, and `pip` does
+that **inside the Docker image**, which `wrangler deploy` builds for you. Adding
+a build command would only add a step that can fail.
+
+If you connect the repo through **Workers Builds** (Cloudflare's Git CI), the
+settings are:
+
+| Field | Value |
+| --- | --- |
+| Root directory | `/` — the repo root, where `wrangler.jsonc` and `Dockerfile` live |
+| **Build command** | *(leave empty)* |
+| **Deploy command** | `npx wrangler deploy` |
+
+Two warnings from Cloudflare's own docs:
+
+* The **non-production branch** deploy command defaults to
+  `npx wrangler versions upload`, which uploads Worker code only — it does *not*
+  publish a new container image or roll out instances. Do not use it to test a
+  container change from a feature branch against your production Worker.
+* Keep `wrangler.jsonc` and `Dockerfile` inside the Workers Builds root
+  directory, or the deploy cannot find them.
+
 ---
 
 ## 5. What it costs
