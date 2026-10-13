@@ -409,3 +409,72 @@ is running, and every login flow makes several outbound calls to Garena.
 3. **If you just need headroom today:** the two gunicorn fixes in section 9 make
    the existing Docker/VPS deployment correct under load, which may be enough on
    its own.
+
+---
+
+## 12. Troubleshooting: the deploy fails on the last step
+
+### `A request to the Cloudflare API (/accounts/<id>/containers/me) failed`
+
+This is the **final** call of `wrangler deploy`, after the image is built, the
+Worker is uploaded and the bindings are printed. Wrangler uses it to read your
+account's container entitlement (the per-deployment vCPU / memory / disk
+limits) before it will create the container application.
+
+If the log looks like this, then **everything this repo controls worked**:
+
+```
+Total Upload: 3.51 KiB / gzip: 1.51 KiB
+Durable Object exports reconciliation:
+  Created: Backend
+Your Worker has access to the following bindings:
+  env.BACKEND (Backend)                          Durable Object
+  env.CONTAINER_POOL_SIZE ("1")                  Environment Variable
+  env.CONTAINER_IDLE_TIMEOUT_MS ("1800000")      Environment Variable
+  env.WEB_CONCURRENCY ("2")                      Environment Variable
+  env.WEB_THREADS ("8")                          Environment Variable
+The following containers are available:
+- tsun-ff-jwt-api-backend (/opt/buildhome/repo/Dockerfile)
+Uploaded tsun-ff-jwt-api (0.99 sec)
+✘ [ERROR] A request to the Cloudflare API (/accounts/.../containers/me) failed.
+```
+
+The image built, the Worker deployed, the Durable Object was created and all
+four vars arrived. The only thing that failed is the **account entitlement
+check**, which means the account is not allowed to run Containers.
+
+**Check these two things, in order:**
+
+1. **The account must be on the Workers Paid plan ($5/month).** Containers are
+   not available on the Workers Free plan. Check under **Workers & Pages →
+   Plans** in the dashboard.
+2. **Containers must be enabled for the account.** In the dashboard, **Workers
+   & Pages → Containers** should exist in the sidebar. If it does not, the
+   feature has not been enabled for the account yet.
+
+You can also confirm the entitlement directly, with an API token that has
+account read access:
+
+```bash
+curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/containers/me"
+```
+
+A healthy response returns your account limits. A 403 or 404 here is the same
+failure the build hit. Retry the deploy once the plan is correct; a single
+transient API failure is also possible, so re-running the build once costs
+nothing.
+
+### The container starts but every request 502s
+
+Almost always a missing secret. `app.py` raises at import time when
+`VALID_API_KEY`, `ADMIN_KEY` or `DATABASE_URL` is absent, so the container
+crashes before it can answer `/healthz` and the Worker's readiness check times
+out.
+
+```bash
+npx wrangler secret put VALID_API_KEY
+npx wrangler secret put ADMIN_KEY
+npx wrangler secret put DATABASE_URL
+npx wrangler deploy
+```
