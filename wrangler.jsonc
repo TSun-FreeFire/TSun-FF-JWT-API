@@ -1,8 +1,17 @@
 {
   // Cloudflare Containers deployment for the TSun FF JWT API.
+  //
+  // This file is the SINGLE SOURCE OF TRUTH for the Worker's configuration.
   // Deploy with:  npx wrangler deploy
-  // Requires the Workers Paid plan ($5/month) because Containers are not
-  // available on the Workers Free plan.
+  // Requires the Workers Paid plan ($5/month): Containers are not available on
+  // the Workers Free plan.
+  //
+  // Do not edit bindings, vars or the compatibility date in the Cloudflare
+  // dashboard. `wrangler deploy` applies what is written here, so dashboard
+  // edits get overwritten on the next deploy. That mismatch is what produces
+  // the "Update your Wrangler configuration to keep deployments in sync"
+  // notice. Secrets are the exception - they are stored separately and survive
+  // deploys; see below.
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "tsun-ff-jwt-api",
   "main": "cloudflare/worker.js",
@@ -12,6 +21,14 @@
   "observability": {
     "enabled": true
   },
+
+  // Serve https://tsun-ff-jwt-api.<subdomain>.workers.dev. Set to false once a
+  // custom domain is attached.
+  "workers_dev": true,
+  // Preview URLs are not generated for Workers that implement Durable Objects,
+  // which includes Containers Workers. Declared explicitly to avoid the
+  // "preview_urls is not in your Wrangler file" warning on every deploy.
+  "preview_urls": false,
 
   "containers": [
     {
@@ -42,6 +59,14 @@
     }
   },
 
+  // NON-SECRET configuration only. This file is committed to git, so never put
+  // VALID_API_KEY, ADMIN_KEY or DATABASE_URL here - set those with
+  // `npx wrangler secret put <NAME>` instead. cloudflare/worker.js forwards
+  // both vars and secrets into the container process as environment variables,
+  // so the Flask app reads them the same way it reads a .env file.
+  //
+  // Every value must be a string; Workers vars are strings, and the container
+  // receives them as strings either way.
   "vars": {
     // How many container instances to spread requests over. 1 keeps the
     // in-process token cache and the warm container working in your favour;

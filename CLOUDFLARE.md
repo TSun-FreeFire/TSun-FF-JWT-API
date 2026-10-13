@@ -172,6 +172,55 @@ Two warnings from Cloudflare's own docs:
 * Keep `wrangler.jsonc` and `Dockerfile` inside the Workers Builds root
   directory, or the deploy cannot find them.
 
+### 4.7 ``Update your Wrangler configuration to keep deployments in sync``
+
+Cloudflare shows this notice when the Worker's settings in the **dashboard**
+differ from `wrangler.jsonc` in the **repo**. It means the two sides disagree,
+not that anything is broken yet.
+
+**Resolve it in the direction of the repo, not the dashboard.** `wrangler deploy`
+applies what is written in `wrangler.jsonc`, so anything you set only in the
+dashboard is overwritten on the next deploy. Once the file in the repo is
+correct, stop editing bindings, vars and the compatibility date in the UI and
+the notice stops appearing.
+
+> **If the notice offers you `"vars": {}`, do not paste that in.** An empty
+> object would drop `CONTAINER_POOL_SIZE`, `CONTAINER_IDLE_TIMEOUT_MS`,
+> `WEB_CONCURRENCY` and `WEB_THREADS`. The code has safe fallbacks for all four,
+> so nothing would crash - you would just silently lose control of container
+> warm-up and pool size. An empty `vars` means the dashboard sees no variables,
+> which is expected while the deployed Worker is still the static-only build
+> from before the config landed on `main`.
+
+The vars this project declares, all non-secret:
+
+| Var | Default | Read by |
+| --- | --- | --- |
+| `CONTAINER_POOL_SIZE` | `1` | the Worker, to pick an instance |
+| `CONTAINER_IDLE_TIMEOUT_MS` | `1800000` | the Durable Object, to keep the container warm |
+| `WEB_CONCURRENCY` | `2` | gunicorn inside the container |
+| `WEB_THREADS` | `8` | gunicorn inside the container |
+
+#### Secrets are the one exception
+
+Secrets are **not** stored in `wrangler.jsonc`, and they survive deploys. Set
+them once:
+
+```bash
+npx wrangler secret put VALID_API_KEY
+npx wrangler secret put ADMIN_KEY
+npx wrangler secret put DATABASE_URL
+```
+
+> ⚠️ **Never put these three in `vars`.** `wrangler.jsonc` is committed to git,
+> so doing that publishes your Neon connection string and API keys in the
+> repository, and they would also appear in plain text in the Cloudflare
+> dashboard.
+
+`cloudflare/worker.js` forwards **both** vars and secrets into the container as
+environment variables, so Flask reads them exactly as it reads your `.env` and
+no application code has to change.
+
 ---
 
 ## 5. What it costs
