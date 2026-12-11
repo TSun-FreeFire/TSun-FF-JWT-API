@@ -143,6 +143,80 @@ RELEASEVERSION = "OB55" #Line:32
 
 ---
 
+## 🐛 Debug Branch
+
+This branch is the same API as `main` — same routes, same status codes,
+same default JSON responses — with one change: **every call shows
+everything that is happening**, step by step.
+
+Each request gets a `trace_id`, and every step is logged to the server
+console as one structured line:
+
+```text
+[DEBUG-TRACE] trace_id=ab12cd34 step=1 +0ms event=request.incoming {"method": "GET", "path": "/v1/auth/<redacted>", ...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=4 +3ms event=cache.miss {...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=6 +5ms event=upstream.request {"name": "guest_token_grant", "method": "POST", "url": "https://100067.connect.garena.com/oauth/guest/token/grant", ...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=7 +212ms event=upstream.response {"name": "guest_token_grant", "status": 200, ...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=9 +215ms event=upstream.request {"name": "major_login", ...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=12 +430ms event=major_login.parsed {"region": "PK", "location": "https://...", ...}
+[DEBUG-TRACE] trace_id=ab12cd34 step=16 +455ms event=request.outgoing {"status": 200, ...}
+```
+
+Traced for every call: the incoming request (method, path, query,
+headers), API-key / admin validation outcome, cache hit/miss/expired,
+**every outbound Garena call** (remote config, guest token grant, token
+inspect, MajorLogin, GetLoginData) with URL, headers, payload, status,
+response and timing, protobuf build + AES sizes, MajorLogin parse
+result, nickname extraction, result normalization, admin DB operations,
+and exactly which step failed when something goes wrong. Startup
+(config, template, database init) is traced too.
+
+### See the trace inside the response
+
+Add `?debug=1` to any JSON endpoint (or send header `X-Debug-Trace: 1`)
+and the same events come back in the response under `_debug`:
+
+```text
+GET /v1/auth/{apikey}?uid={uid}&password={password}&debug=1
+```
+
+```json
+{
+  "accountId": "1234567897",
+  "token": "eyJ...",
+  "_debug": {
+    "trace_id": "ab12cd34",
+    "events": [
+      {"step": 1, "elapsed_ms": 0, "event": "request.incoming", "...": "..."},
+      {"step": 2, "elapsed_ms": 1, "event": "auth.validate_start", "...": "..."}
+    ]
+  }
+}
+```
+
+Without `?debug=1` the response is exactly like `main` — no `_debug`.
+
+### Turn tracing off
+
+Tracing is **on by default on this branch**. Set `DEBUG_TRACE=0`
+(or `false` / `no`) in the environment to switch it off.
+
+### Secrets stay secret
+
+Passwords, API keys, admin keys, access tokens and JWTs are **never**
+printed — not in logs, not in `_debug`. They appear only as length +
+short SHA-256 fingerprint, e.g.
+`{"redacted": true, "present": true, "len": 32, "sha256": "9f2c41ab07e1"}`,
+so you can still tell whether two steps used the same value. Binary
+protobuf responses are shown as byte length + fingerprint, never as a
+raw dump (they contain the JWT in plain text).
+
+> ⚠️ Debug logs still contain UIDs, IP addresses, regions and server
+> URLs. Do not share them publicly, and do not run this branch as your
+> production deployment — it is for debugging. Use `main` in production.
+
+---
+
 ## 🌍 Author
 
 **Developed By:** [༯𝙎ค૯𝙀𝘿✘🫀](https://github.com/saeedx302)
