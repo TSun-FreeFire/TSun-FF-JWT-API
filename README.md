@@ -28,7 +28,7 @@ Built using **Protobuf**, **AES encryption**, and **async HTTPX** for maximum ac
 ✅ Protobuf Parsing (LoginRes)  
 ✅ Region, Token, and Ban Info Extraction  
 ✅ Best-effort in-game nickname enrichment via GetLoginData
-✅ Fast Async I/O with `httpx`  
+✅ Upstream calls with `requests`  
 ✅ Built-in API Key Security  
 ✅ Clean JSON Response  
 
@@ -71,7 +71,7 @@ cd TSun-FF-JWT-API
 ### Step 2 — Install Dependencies
 
 ```bash
-pip install flask httpx pycryptodome protobuf
+pip install flask requests pycryptodome protobuf
 ```
 
 ### Step 3 — Run Server
@@ -130,7 +130,8 @@ You can modify the following in `app.py`:
 
 ```python
 VALID_API_KEY = "tsun"  #Line:33
-RELEASEVERSION = "OB55" #Line:32
+# Release version + MajorLogin server are fetched live from the
+# version endpoint (BOOTSTRAP_VERSION / BOOTSTRAP_RELEASE in app.py)
 ```
 
 ---

@@ -1,5 +1,5 @@
 flask
-httpx
+requests
 protobuf>=6.30,<7
 pycryptodome
 gunicorn
