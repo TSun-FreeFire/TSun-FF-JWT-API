@@ -1,0 +1,171 @@
+"""Tests for the Garena login flow. No network or real credentials."""
+
+import logging
+import os
+import sys
+import types
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+os.environ.setdefault("VALID_API_KEY", "test-master-key")
+os.environ.setdefault("ADMIN_KEY", "test-admin-key")
+os.environ.setdefault("DATABASE_URL", "postgresql://test.invalid/test")
+os.environ.pop("CONFIG_URL", None)
+
+if "psycopg2" not in sys.modules:
+    _fake_psycopg2 = types.ModuleType("psycopg2")
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, *args, **kwargs):
+            pass
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        rowcount = 0
+
+    class _FakeConnection:
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    _fake_psycopg2.connect = lambda *a, **k: _FakeConnection()
+    _fake_psycopg2.extensions = types.SimpleNamespace(connection=_FakeConnection)
+    sys.modules["psycopg2"] = _fake_psycopg2
+
+import app as app_module  # noqa: E402
+import enzoxtsun_pb2  # noqa: E402
+
+
+def _parse_fields(data):
+    fields = {}
+    offset = 0
+    while offset < len(data):
+        tag, offset = _read_varint(data, offset)
+        number, wire_type = tag >> 3, tag & 7
+        if wire_type == 0:
+            fields[number], offset = _read_varint(data, offset)
+        elif wire_type == 2:
+            length, offset = _read_varint(data, offset)
+            raw = data[offset:offset + length]
+            offset += length
+            try:
+                fields[number] = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                fields[number] = raw
+        else:
+            break
+    return fields
+
+
+def _read_varint(data, offset):
+    value = 0
+    shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, offset
+        shift += 7
+
+
+class PayloadTests(unittest.TestCase):
+    def test_payload_fields(self):
+        payload = app_module.build_login_request(
+            "open-id-123", "access-token-456", "1.135.4", "2019121503", 4
+        )
+        fields = _parse_fields(payload)
+        self.assertEqual(fields[4], "free fire")
+        self.assertEqual(fields[7], "1.135.4")
+        self.assertEqual(fields[22], "open-id-123")
+        self.assertEqual(fields[29], "access-token-456")
+        self.assertEqual(fields[70], 4)
+        self.assertEqual(fields[83], "2019121503")
+        self.assertEqual(fields[94], app_module.FIELD_94)
+        self.assertEqual(fields[102].encode("utf-8"), app_module.FIELD_102)
+        self.assertEqual(fields[108], app_module.FIELD_108)
+
+    def test_platform_order_tries_preferred_first(self):
+        self.assertEqual(app_module._platform_order(4), [4, 1, 2, 3, 5, 6, 7, 8, 9])
+        self.assertEqual(app_module._platform_order(99)[0], 4)
+        self.assertEqual(app_module._preferred_platform({"main_active_platform": 7}), 7)
+        self.assertEqual(app_module._preferred_platform({}), 4)
+
+
+class ResponseShapeTests(unittest.TestCase):
+    def test_parse_major_login_response_with_prefix(self):
+        message = enzoxtsun_pb2.MajorLoginRes()
+        message.account_id = 1234567897
+        message.region = "PK"
+        message.token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"
+        message.url = "https://clientbp.example.test"
+        content = b"\x00" * 64 + message.SerializeToString()
+        result = app_module._parse_major_login_response(content)
+        self.assertEqual(result["account_id"], "1234567897")
+        self.assertEqual(result["region"], "PK")
+        self.assertEqual(result["token"], message.token)
+        self.assertEqual(result["location"], "https://clientbp.example.test")
+
+    def test_normalized_response_keeps_old_json_shape(self):
+        result = app_module._normalize_result(
+            {
+                "account_id": "1234567897",
+                "name": "PlayerName",
+                "region": "PK",
+                "location": "https://clientbp.example.test",
+                "token": "eyJ.example.token",
+            },
+            "access-token-456",
+            "42424242",
+        )
+        self.assertEqual(
+            list(result.keys()),
+            [
+                "accountId", "name", "agoraEnvironment", "ipRegion",
+                "lockRegion", "notiRegion", "serverUrl", "accessToken",
+                "token", "region", "status", "uid",
+            ],
+        )
+
+    def test_routes_and_saeed_key_prefix(self):
+        rules = {rule.rule for rule in app_module.app.url_map.iter_rules()}
+        self.assertIn("/v1/auth/<string:apikey>", rules)
+        source = open(app_module.__file__, encoding="utf-8").read()
+        self.assertIn('"saeed_" + secrets.token_hex(12)', source)
+
+
+class LogRedactionTests(unittest.TestCase):
+    def test_werkzeug_url_password_and_key_are_redacted(self):
+        record = logging.LogRecord(
+            "werkzeug", logging.INFO, __file__, 1,
+            '127.0.0.1 - - "GET /v1/auth/saeed_secretkey?uid=1&password=hunter2 HTTP/1.1" 200 -',
+            (), None,
+        )
+        self.assertTrue(app_module._RedactLogFilter().filter(record))
+        message = record.getMessage()
+        self.assertNotIn("hunter2", message)
+        self.assertNotIn("saeed_secretkey", message)
+        self.assertIn("password=<redacted>", message)
+
+
+if __name__ == "__main__":
+    unittest.main()

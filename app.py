@@ -2,27 +2,60 @@ import asyncio
 import base64
 import copy
 import hashlib
-import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
-import httpx
+import requests
+import urllib3
 import psycopg2
 from Crypto.Cipher import AES
 from flask import Flask, jsonify, render_template, request
 from google.protobuf.message import DecodeError
 from dotenv import load_dotenv
 
-import my_pb2
 import enzoxtsun_pb2
 
 load_dotenv()
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+class _RedactLogFilter(logging.Filter):
+    """Keep guest passwords and API keys out of server logs.
+
+    Werkzeug logs the full request URL, query string included, so without
+    this every login writes the guest password to the console/log file.
+    """
+
+    _patterns = (
+        (re.compile(r"(?i)\b(password|access_token|apikey|api_key|admin_key)=[^&\s\"']+"), r"\1=<redacted>"),
+        (re.compile(r"(/v1/auth/)[^?\s\"']+"), r"\1<redacted>"),
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        redacted = message
+        for pattern, replacement in self._patterns:
+            redacted = pattern.sub(replacement, redacted)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+for _logger_name in ("werkzeug", "app"):
+    logging.getLogger(_logger_name).addFilter(_RedactLogFilter())
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_RedactLogFilter())
 
 
 class UpstreamTimeoutError(RuntimeError):
@@ -38,28 +71,47 @@ class InvalidMajorLoginResponse(RuntimeError):
 
 
 # === Configuration ===
+# Upstream protocol values from the verified working login flow.
+# The public API stays Saeed's: same routes, saeed_ API keys, and the old
+# JSON response shape. Only the Garena login flow underneath changed.
 MAIN_KEY = base64.b64decode(
-    os.environ.get("MAIN_KEY_B64", "WWcmdGMlREV1aDYlWmNeOA==")
+    os.environ.get("MAIN_KEY_B64", "ND4hP0RNRio0VSs6VCQuNA==")
 )
 MAIN_IV = base64.b64decode(
-    os.environ.get("MAIN_IV_B64", "Nm95WkRyMjJFM3ljaGpNJQ==")
+    os.environ.get("MAIN_IV_B64", "dHJ1MSplTiF0SUMuYn1qfg==")
 )
 USERAGENT = os.environ.get(
     "USERAGENT",
     "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
 )
-RELEASEVERSION = os.environ.get("RELEASEVERSION", "OB55")
-MAJOR_LOGIN_URL = os.environ.get(
-    "MAJOR_LOGIN_URL", "https://loginbp.ppmainecoonghj.com"
-).rstrip("/")
+BOOTSTRAP_VERSION = os.environ.get("BOOTSTRAP_VERSION", "1.135.2")
+BOOTSTRAP_RELEASE = os.environ.get("BOOTSTRAP_RELEASE", "OB55")
+FALLBACK_VERSION_CODE = os.environ.get("FALLBACK_VERSION_CODE", "2019121503")
+VERSION_INFO_URL = os.environ.get(
+    "VERSION_INFO_URL", "https://version.ggwhitehawk.com/live/ver.php"
+)
+# Optional explicit overrides. When unset, the live version endpoint decides
+# the release version and MajorLogin server at request time.
+RELEASEVERSION = os.environ.get("RELEASEVERSION") or None
+MAJOR_LOGIN_URL = (os.environ.get("MAJOR_LOGIN_URL") or "").rstrip("/") or None
 TOKEN_GRANT_URL = os.environ.get(
-    "TOKEN_GRANT_URL", "https://100067.connect.garena.com/oauth/guest/token/grant"
+    "TOKEN_GRANT_URL",
+    "https://100067.connect.garena.com/api/v2/oauth/guest/token:grant",
 )
 TOKEN_INSPECT_URL = os.environ.get(
     "TOKEN_INSPECT_URL", "https://100067.connect.garena.com/oauth/token/inspect"
 )
 CONFIG_URL = os.environ.get("CONFIG_URL")
-REQUEST_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "15"))
+REQUEST_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "30"))
+PLATFORM_FIELD = 70
+FIELD_94 = (
+    "KqsHTwiTohVhL9t8dpkxEb+jnDYS4XLx3F617IpTZGMdiHOry35g2vDq4qeKEYV2tvoXWzkaKK46"
+    "MPd0Zxrs7OgDN9vPvi4c64TQffvaCBIFBMOH"
+)
+FIELD_102 = bytes.fromhex("4001164e020d0b5364")
+FIELD_108 = bytes.fromhex(
+    "47475245010101006b020000966fe669f7b53b3a128690a879e4888138ef11480103b4902e4200ad68fba25ce117cc06f1715112325b0f0c53657c1ad2a7e37e35a95df28b709e091343dbb55e132ce3f387c2d9e5becfe6cbdfc8a4c30450fbca3b80c87b53e999dd3534be12ac811ee8c043a262f2c64c7a461cea083d9415d392eeeddeeeeac4735834db3459d2551f771d4752d8dc1b28cef9b9702b4191ec3619091dfb1b54ac47af3915d7afeaf9f45e33a878e846502f5aaefd2ba5faa44958df675130fa55902901f009cc4dc0fe067ddf88b71c5490ff5d0243c7ffdf3dd224f1902ca718bbd36d32c082e6127ebe9f054cad8a372fdc50d6dd464ba3e441f2628a3a7507428c2a32626699e1ba790958e0720ac708cc9e00b1c52ded33c87cf8909eec19a07c8623b826a575d5e19381f794d7a15c103ffc26be796eadf06734a9adb819a6d9204785fa4fd0dc71750a623e17adcf737aaff94f5622874c617520df8fde6ccc74403a5b75b492bbad087615a1e51ba34807227a74f39ebe6adf526d92dee15af15dc11953b6ee66ef8d37a9850a3e1dbdca9992ace8d7695af15c178702627436e25b9433dbee11d4cdd33e3edf54c41eca69a27164289238239797fc1434dc6f74ea31af405276b06027e3b5579208553881d7c24afc118ce32d487c9c7daf1a0b00088d96cffb558e6b6833e1f9c2045f036d99ca8343db484d00beb5bf0ad49f9a4943df914d56c55783455470a6d062c98ce8fe18104d2c93ac15d51a436102f3a08358bdcd9ec9efad6fd9ee894249d6645d920a33da8f601587c713b259e534ae9d58440a7db42ac0a45997dd81273a5559a4288aade781a4fca201d569603949b6c633e6ee6b09b0b3895ca76a705695f299e6a41757897c55cf4b5f84c3eed8a0d6dc3e9aea426ec1c75a5c7a916ab6"
+)
 T = TypeVar("T")
 CACHE_TTL = int(os.environ.get("TOKEN_CACHE_TTL", "25200"))
 CACHE_ENABLED = os.environ.get("TOKEN_CACHE_ENABLED", "1").lower() not in {
@@ -67,7 +119,60 @@ CACHE_ENABLED = os.environ.get("TOKEN_CACHE_ENABLED", "1").lower() not in {
     "false",
     "no",
 }
-TEMPLATE_FILE = os.path.join(os.path.dirname(__file__), "template_gamedata.bin")
+
+
+class _UpstreamResponse:
+    def __init__(self, response: "requests.Response") -> None:
+        self.status_code = response.status_code
+        self.headers = dict(response.headers)
+        self.content = response.content
+        self._response = response
+
+    def json(self) -> Any:
+        return self._response.json()
+
+
+def _request_sync(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    data: bytes | None = None,
+    verify: bool = True,
+    timeout: float = REQUEST_TIMEOUT,
+) -> _UpstreamResponse:
+    last_error: Exception | None = None
+    for attempt in (1, 2):
+        try:
+            response = requests.request(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                data=data,
+                verify=verify,
+                timeout=timeout,
+            )
+            return _UpstreamResponse(response)
+        except requests.Timeout as exc:
+            raise UpstreamTimeoutError from exc
+        except requests.ConnectionError as exc:
+            last_error = exc
+            if attempt == 1:
+                time.sleep(1)
+                continue
+        except requests.RequestException as exc:
+            raise UpstreamRequestError(str(exc)) from exc
+    raise UpstreamRequestError(
+        f"Could not connect to upstream: {last_error}"
+    ) from last_error
+
+
+async def _request(method: str, url: str, **kwargs: Any) -> _UpstreamResponse:
+    return await asyncio.to_thread(_request_sync, method, url, **kwargs)
 
 
 def _load_remote_config() -> None:
@@ -76,10 +181,11 @@ def _load_remote_config() -> None:
     if not CONFIG_URL:
         return
     try:
-        response = httpx.get(CONFIG_URL, timeout=10.0)
-        response.raise_for_status()
+        response = _request_sync("GET", CONFIG_URL, timeout=10.0)
+        if response.status_code != 200:
+            raise UpstreamRequestError(f"HTTP {response.status_code}")
         config = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as exc:
+    except (UpstreamTimeoutError, UpstreamRequestError, ValueError) as exc:
         raise RuntimeError("Failed to load runtime configuration") from exc
     if not isinstance(config, dict):
         return
@@ -110,20 +216,8 @@ if not VALID_API_KEY or not ADMIN_KEY or not DATABASE_URL:
     raise RuntimeError(f"Missing required environment variable(s): {', '.join(missing)}")
 
 
-# === Template and cache ===
+# === Cache ===
 
-def _load_template() -> bytes:
-    try:
-        with open(TEMPLATE_FILE, "rb") as template_handle:
-            template = template_handle.read()
-        message = cast(Any, getattr(my_pb2, "GameData"))()
-        message.ParseFromString(template)
-    except (OSError, ValueError) as exc:
-        raise RuntimeError("Invalid or missing OB55 template_gamedata.bin") from exc
-    return template
-
-
-RAW_TEMPLATE = _load_template()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -155,6 +249,7 @@ def _cache_set(key: str, value: dict[str, Any]) -> None:
 
 
 # === Database and API-key validation ===
+
 
 def get_db_connection() -> psycopg2.extensions.connection:
     return psycopg2.connect(DATABASE_URL)
@@ -220,7 +315,8 @@ def _require_header_api_key() -> tuple[Any, int] | None:
     return None
 
 
-# === OB55 protocol ===
+# === Garena login protocol ===
+
 
 def pad(data: bytes) -> bytes:
     pad_len = AES.block_size - len(data) % AES.block_size
@@ -229,115 +325,241 @@ def pad(data: bytes) -> bytes:
 
 def aes_encrypt(data: bytes) -> bytes:
     cipher = AES.new(MAIN_KEY, AES.MODE_CBC, MAIN_IV)
-    return cipher.encrypt(pad(data))
+    padded = pad(data)
+    encrypted = cipher.encrypt(padded)
+    return encrypted
 
 
-def build_login_request(open_id: str, access_token: str) -> bytes:
-    message = cast(Any, getattr(my_pb2, "GameData"))()
-    message.ParseFromString(RAW_TEMPLATE)
-    message.open_id = open_id
-    message.access_token = access_token
-    return message.SerializeToString()
+def _wire_varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 127:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
 
 
-def _raise_upstream_error(exc: Exception) -> None:
-    if isinstance(exc, httpx.TimeoutException):
-        raise UpstreamTimeoutError from exc
-    if isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError)):
-        raise UpstreamRequestError from exc
-    raise UpstreamRequestError from exc
+def _wire_field(field_number: int, value: Any) -> bytes:
+    if isinstance(value, bool):
+        value = 1 if value else 0
+    if isinstance(value, int):
+        return _wire_varint((field_number << 3) | 0) + _wire_varint(value)
+    raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+    return _wire_varint((field_number << 3) | 2) + _wire_varint(len(raw)) + raw
 
 
-async def get_access_token(uid: str, password: str) -> tuple[str | None, str | None]:
-    headers = {
-        "User-Agent": "GarenaMSDK/4.0.44(SM-G998B ;Android 9;en;US;app 1.132.1 2019121229;)",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Connection": "close",
+def build_login_request(
+    open_id: str,
+    access_token: str,
+    client_version: str,
+    client_version_code: str,
+    platform: int,
+) -> bytes:
+    fields: dict[int, Any] = {
+        3: time.strftime("%Y-%m-%d %H:%M:%S"),
+        4: "free fire",
+        5: 1,
+        7: client_version,
+        8: "Android OS 13 / API-33 (TP1A.220624.014_MOD1/eng.compil.20241021.172233)",
+        9: "Handheld",
+        10: "45412",
+        11: "WIFI",
+        12: 1280,
+        13: 720,
+        14: "360",
+        15: "ARM64 FP ASIMD AES | 2256 | 8",
+        16: 5459,
+        17: "Mali-G610",
+        18: "OpenGL ES 3.2 v1.g18p0-01eac0.cd571ae59e7ea544df5464df2f921592",
+        19: "Google|dcb19845-ccc2-461c-b25d-3649968b6e56",
+        20: "162.128.225.202",
+        21: "en",
+        22: open_id,
+        23: "4",
+        24: "Handheld",
+        25: "vivo V2238",
+        26: "SG",
+        29: access_token,
+        30: 1,
+        41: "45412",
+        42: "WIFI",
+        57: "1ac4b80ecf0478a44203bf8fac6120f5",
+        60: 28294,
+        61: 23330,
+        62: 2268,
+        64: 23458,
+        65: 28294,
+        66: 23458,
+        67: 28294,
+        PLATFORM_FIELD: platform,
+        73: 1,
+        74: "/data/app/~~WdrRGrSpLpM8bAOBWGlNbA==/com.dts.freefireth-6xEWJNa-_NAixi-6sdVZ4Q==/lib/arm64",
+        76: 1,
+        77: "5c88d87289ac28a96ef28de08b51e00c|/data/app/~~WdrRGrSpLpM8bAOBWGlNbA==/com.dts.freefireth-6xEWJNa-_NAixi-6sdVZ4Q==/base.apk",
+        78: 6,
+        79: 2,
+        81: "64",
+        83: client_version_code,
+        85: 3,
+        86: "OpenGLES2",
+        87: 8191,
+        88: 4,
+        92: 10247,
+        93: "3rd_party",
+        94: FIELD_94,
+        95: 2000000,
+        96: '{"cur_rate":[30,45,60],"support_etc2":false}',
+        97: 1,
+        98: 1,
+        99: "4",
+        100: "4",
+        102: FIELD_102,
+        104: 54817,
+        105: 1,
+        106: "https://dl.cdn.freefiremobile.com/live/ABHotUpdates/|https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
+        107: "1.4ef81b4991eb0446",
+        108: FIELD_108,
     }
-    data = {
-        "uid": str(uid),
-        "password": str(password),
+    serialized = b"".join(_wire_field(number, value) for number, value in fields.items())
+    return serialized
+
+
+def _preferred_platform(data: dict[str, Any]) -> int:
+    try:
+        platform = int(data.get("main_active_platform") or data.get("platform") or 4)
+    except (TypeError, ValueError):
+        return 4
+    return platform if 1 <= platform <= 9 else 4
+
+
+def _platform_order(preferred_platform: int) -> list[int]:
+    preferred = _preferred_platform({"platform": preferred_platform})
+    return [preferred] + [p for p in range(1, 10) if p != preferred]
+
+
+async def get_access_token(uid: str, password: str) -> dict[str, Any]:
+    try:
+        uid_value = int(uid)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("uid must be a number") from exc
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "GarenaMSDK/4.0.19",
+    }
+    payload = {
+        "client_id": 100067,
+        "client_secret": os.environ.get(
+            "CLIENT_SECRET",
+            "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
+        ),
+        "client_type": 2,
+        "password": password,
         "response_type": "token",
-        "client_type": "2",
-        "client_secret": os.environ.get("CLIENT_SECRET", "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"),
-        "client_id": "100067",
-        "app_id": "100067",
+        "uid": uid_value,
     }
-    timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(TOKEN_GRANT_URL, data=data, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError) as exc:
-        _raise_upstream_error(exc)
-    result = payload if isinstance(payload, dict) else {}
-    access_token = result.get("access_token")
-    open_id = result.get("open_id")
-    return (
-        access_token if isinstance(access_token, str) else None,
-        open_id if isinstance(open_id, str) else None,
+    response = await _request(
+        "POST", TOKEN_GRANT_URL, json_body=payload, headers=headers
     )
-
-
-async def inspect_access_token(access_token: str) -> dict[str, Any] | None:
-    headers = {
-        "User-Agent": "GarenaMSDK/4.0.44(SM-G998B ;Android 9;en;US;app 1.132.1 2019121229;)",
-        "Connection": "close",
-    }
-    timeout = httpx.Timeout(REQUEST_TIMEOUT)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.get(
-                TOKEN_INSPECT_URL,
-                params={"app_id": "100067", "token": access_token},
-                headers=headers,
-            )
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, json.JSONDecodeError) as exc:
-        _raise_upstream_error(exc)
-    result = payload if isinstance(payload, dict) else {}
-    open_id = result.get("open_id")
-    return result if isinstance(open_id, str) and open_id else None
+        result = response.json()
+    except ValueError as exc:
+        raise UpstreamRequestError("Guest token grant returned non-JSON") from exc
+    if response.status_code != 200 or not isinstance(result, dict) or result.get("code") != 0:
+        if response.status_code >= 500:
+            raise UpstreamRequestError("Guest token grant failed upstream")
+        raise ValueError("Guest token grant failed")
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    access_token = data.get("access_token")
+    open_id = data.get("open_id")
+    if not isinstance(access_token, str) or not isinstance(open_id, str):
+        raise ValueError("Guest token response was incomplete")
+    return {
+        "access_token": access_token,
+        "open_id": open_id,
+        "uid": str(data.get("uid", uid)),
+        "platform": _preferred_platform(data),
+    }
 
 
-def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if not byte & 0x80:
-            return value, offset
-        shift += 7
-    raise InvalidMajorLoginResponse
+async def inspect_access_token(access_token: str) -> dict[str, Any]:
+    response = await _request(
+        "GET", TOKEN_INSPECT_URL, params={"token": access_token}
+    )
+    if response.status_code != 200:
+        if response.status_code >= 500:
+            raise UpstreamRequestError("Token inspect failed upstream")
+        raise ValueError("Access token is invalid")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise UpstreamRequestError("Token inspect returned non-JSON") from exc
+    data = result.get("data", result) if isinstance(result, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    open_id = data.get("open_id")
+    if not isinstance(open_id, str) or not open_id:
+        raise ValueError("Access token is invalid")
+    return {
+        "access_token": access_token,
+        "open_id": open_id,
+        "uid": str(data.get("uid", "")),
+        "platform": _preferred_platform(data),
+    }
 
 
-def _parse_wire_fields(data: bytes, depth: int = 0) -> list[tuple[int, int, bytes | int]]:
-    if depth > 8 or len(data) > 2_000_000:
-        raise InvalidMajorLoginResponse
-    fields: list[tuple[int, int, bytes | int]] = []
-    offset = 0
-    while offset < len(data):
-        tag, offset = _read_varint(data, offset)
-        field_number, wire_type = tag >> 3, tag & 7
-        if not field_number:
-            raise InvalidMajorLoginResponse
-        if wire_type == 0:
-            value, offset = _read_varint(data, offset)
-        elif wire_type == 2:
-            length, offset = _read_varint(data, offset)
-            if length > 1_000_000 or offset + length > len(data):
-                raise InvalidMajorLoginResponse
-            value = data[offset : offset + length]
-            offset += length
-        else:
-            raise InvalidMajorLoginResponse
-        fields.append((field_number, wire_type, value))
-    return fields
+async def _fetch_version_info() -> dict[str, str]:
+    params = {
+        "version": BOOTSTRAP_VERSION,
+        "lang": "en",
+        "device": "android",
+        "channel": "3rd_party",
+        "appstore": "thirdparty",
+        "region": "DEFAULT",
+        "release_version": BOOTSTRAP_RELEASE,
+        "whitelist_version": "1.8.1",
+        "whitelist_sp_version": "1.0.0",
+        "device_name": "vivo V2238",
+        "device_CPU": "ARM64 FP ASIMD AES",
+        "device_GPU": "Mali-G610",
+        "device_mem": "5460",
+    }
+    headers = {
+        "Host": "version.ggwhitehawk.com",
+        "User-Agent": USERAGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-GA-SV": str(int(time.time())),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": "2018.4.12f1",
+    }
+    response = await _request(
+        "GET", VERSION_INFO_URL, params=params, headers=headers, verify=False
+    )
+    if response.status_code != 200:
+        raise UpstreamRequestError(
+            f"Version info failed with HTTP {response.status_code}"
+        )
+    try:
+        info = response.json()
+    except ValueError as exc:
+        raise UpstreamRequestError("Version info returned non-JSON") from exc
+    if not isinstance(info, dict):
+        raise UpstreamRequestError("Version info response was invalid")
+    server_url = MAJOR_LOGIN_URL or str(info.get("server_url") or "").rstrip("/")
+    if not server_url:
+        raise UpstreamRequestError("Version info returned no server_url")
+    version = {
+        "client_version": str(info.get("remote_version") or BOOTSTRAP_VERSION),
+        "release_version": RELEASEVERSION
+        or str(info.get("latest_release_version") or BOOTSTRAP_RELEASE),
+        "client_version_code": str(
+            info.get("client_version_code")
+            or info.get("version_code")
+            or FALLBACK_VERSION_CODE
+        ),
+        "server_url": server_url,
+    }
+    return version
 
 
 def _extract_get_login_nickname(content: bytes) -> str | None:
@@ -349,12 +571,16 @@ def _extract_get_login_nickname(content: bytes) -> str | None:
         except DecodeError:
             continue
         if message.nickname and len(message.nickname) <= 128:
-            return message.nickname.strip() or None
+            nickname = message.nickname.strip() or None
+            return nickname
     return None
 
 
 async def _fetch_login_data_nickname(
-    encrypted_data: bytes, location: str | None, major_token: str | None
+    encrypted_data: bytes,
+    location: str | None,
+    major_token: str | None,
+    release_version: str,
 ) -> str | None:
     if not location or not major_token:
         return None
@@ -363,43 +589,47 @@ async def _fetch_login_data_nickname(
         "Connection": "Keep-Alive",
         "Accept-Encoding": "deflate, gzip",
         "Content-Type": "application/x-www-form-urlencoded",
-        "X-GA-SV": os.environ.get("X_GA_SV", "1790603268"),
+        "X-GA-SV": str(int(time.time())),
         "X-Unity-Version": "2018.4.12f1",
         "X-GA": "v1 1",
-        "ReleaseVersion": RELEASEVERSION,
+        "ReleaseVersion": release_version,
         "Authorization": f"Bearer {major_token}",
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT)) as client:
-            response = await client.post(
-                f"{location.rstrip('/')}/GetLoginData",
-                content=encrypted_data,
-                headers=headers,
-            )
-            response.raise_for_status()
+        response = await _request(
+            "POST",
+            f"{location.rstrip('/')}/GetLoginData",
+            data=encrypted_data,
+            headers=headers,
+            verify=False,
+        )
+        if response.status_code != 200:
+            raise UpstreamRequestError(f"HTTP {response.status_code}")
         if not response.content:
             return None
         return _extract_get_login_nickname(response.content)
-    except (httpx.TimeoutException, httpx.RequestError, httpx.HTTPStatusError, InvalidMajorLoginResponse):
+    except (UpstreamTimeoutError, UpstreamRequestError, InvalidMajorLoginResponse) as exc:
         app.logger.warning("GetLoginData nickname enrichment failed")
         return None
 
 
 def _parse_major_login_response(content: bytes) -> dict[str, Any]:
-    """Parse the MajorLoginRes schema, tolerating a bounded transport prefix."""
-    for offset in range(min(128, len(content))):
+    """Parse MajorLoginRes, tolerating known transport prefixes."""
+    for offset in (64, 0, 8, 16, 32, 48, 56, 72, 80, 96, 112, 128):
+        if offset >= len(content):
+            continue
         message = enzoxtsun_pb2.MajorLoginRes()
         try:
             message.ParseFromString(content[offset:])
         except DecodeError:
             continue
-        if not message.token or not message.account_id:
+        if not message.token.startswith("eyJ"):
             continue
         return {
-            "account_id": str(message.account_id),
-            "region": message.region,
+            "account_id": str(message.account_id) if message.account_id else None,
+            "region": message.region or "N/A",
             "token": message.token,
-            "location": message.url,
+            "location": message.url or None,
             "server_time": message.server_time,
             "aes_ak": message.aes_ak,
             "iv_i": message.iv_i,
@@ -407,64 +637,72 @@ def _parse_major_login_response(content: bytes) -> dict[str, Any]:
     raise InvalidMajorLoginResponse
 
 
-async def send_major_login(open_id: str, access_token: str) -> dict[str, Any]:
-    encrypted_data = aes_encrypt(build_login_request(open_id, access_token))
-    headers = {
-        "User-Agent": USERAGENT,
-        "Connection": "Keep-Alive",
-        "Accept-Encoding": "deflate, gzip",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Expect": "100-continue",
-        "X-GA-SV": os.environ.get("X_GA_SV", "1790603268"),
-        "X-Unity-Version": "2018.4.12f1",
-        "X-GA": "v1 1",
-        "ReleaseVersion": RELEASEVERSION,
-    }
-    timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{MAJOR_LOGIN_URL}/MajorLogin",
-                content=encrypted_data,
-                headers=headers,
-            )
-            response.raise_for_status()
-    except httpx.TimeoutException as exc:
-        raise UpstreamTimeoutError from exc
-    except httpx.HTTPStatusError as exc:
-        app.logger.warning(
-            "MajorLogin upstream returned HTTP %s (content_type=%s, bytes=%d)",
-            exc.response.status_code,
-            exc.response.headers.get("content-type", "unknown"),
-            len(exc.response.content),
-        )
-        raise UpstreamRequestError from exc
-    except httpx.RequestError as exc:
-        raise UpstreamRequestError from exc
+async def send_major_login(
+    open_id: str, access_token: str, preferred_platform: int = 4
+) -> dict[str, Any]:
+    version = await _fetch_version_info()
+    major_url = f"{version['server_url']}/MajorLogin"
+    host = major_url.split("://", 1)[1].split("/", 1)[0]
+    tried: list[dict[str, Any]] = []
 
-    content_type = response.headers.get("content-type", "unknown")
-    content = response.content
-    if not content:
-        app.logger.warning("MajorLogin upstream returned an empty response (content_type=%s)", content_type)
-        raise InvalidMajorLoginResponse
-    try:
-        result = _parse_major_login_response(content)
+    for platform in _platform_order(preferred_platform):
+        encrypted_data = aes_encrypt(
+            build_login_request(
+                open_id,
+                access_token,
+                version["client_version"],
+                version["client_version_code"],
+                platform,
+            )
+        )
+        headers = {
+            "Host": host,
+            "User-Agent": USERAGENT,
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "X-GA-SV": str(int(time.time())),
+            "Authorization": "Bearer",
+            "X-GA": "v1 1",
+            "ReleaseVersion": version["release_version"],
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Unity-Version": "2018.4.12f1",
+            "Content-Length": str(len(encrypted_data)),
+        }
+        try:
+            response = await _request(
+                "POST", major_url, data=encrypted_data, headers=headers,
+                verify=False,
+            )
+        except UpstreamTimeoutError as exc:
+            tried.append({"platform": platform, "status": 0, "error": "timeout"})
+            continue
+        except UpstreamRequestError as exc:
+            tried.append({"platform": platform, "status": 0, "error": "request_error"})
+            continue
+
+        content = response.content
+        tried.append(
+            {"platform": platform, "status": response.status_code, "bytes": len(content)}
+        )
+        if response.status_code != 200 or not content:
+            continue
+        try:
+            result = _parse_major_login_response(content)
+        except InvalidMajorLoginResponse:
+            continue
+        result["platform"] = platform
         nickname = await _fetch_login_data_nickname(
             encrypted_data,
             result.get("location") if isinstance(result.get("location"), str) else None,
             result.get("token") if isinstance(result.get("token"), str) else None,
+            version["release_version"],
         )
         if nickname:
             result["name"] = nickname
         return result
-    except InvalidMajorLoginResponse:
-        app.logger.warning(
-            "MajorLogin response was not valid protobuf (status=%s, content_type=%s, bytes=%d)",
-            response.status_code,
-            content_type,
-            len(content),
-        )
-        raise
+
+    app.logger.warning("MajorLogin failed on every platform: %s", tried)
+    raise InvalidMajorLoginResponse("No platform returned a valid JWT")
 
 
 def _normalize_result(
@@ -493,20 +731,19 @@ def _normalize_result(
 
 
 async def generate_from_credentials(uid: str, password: str) -> dict[str, Any]:
-    access_token, open_id = await get_access_token(uid, password)
-    if not access_token or not open_id:
-        raise ValueError("Guest token response was incomplete")
-    return _normalize_result(await send_major_login(open_id, access_token), access_token, uid)
+    grant = await get_access_token(uid, password)
+    result = await send_major_login(
+        grant["open_id"], grant["access_token"], grant["platform"]
+    )
+    return _normalize_result(result, grant["access_token"], grant["uid"])
 
 
 async def generate_from_access_token(access_token: str) -> dict[str, Any]:
     token_data = await inspect_access_token(access_token)
-    if not token_data:
-        raise ValueError("Access token is invalid")
     result = await send_major_login(
-        token_data["open_id"], access_token
+        token_data["open_id"], access_token, token_data["platform"]
     )
-    return _normalize_result(result, access_token, str(token_data.get("uid", "")))
+    return _normalize_result(result, access_token, token_data["uid"])
 
 
 def _run(coroutine: Awaitable[T]) -> T:
@@ -569,13 +806,13 @@ def auth_route(apikey: str) -> Any:
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except UpstreamTimeoutError:
-        app.logger.warning("OB55 JWT generation timed out")
+        app.logger.warning("JWT generation timed out")
         return jsonify({"error": "Upstream service timed out."}), 504
     except (UpstreamRequestError, InvalidMajorLoginResponse):
-        app.logger.warning("OB55 JWT generation received an invalid upstream response")
+        app.logger.warning("JWT generation received an invalid upstream response")
         return jsonify({"error": "Upstream login response was invalid."}), 502
     except Exception:
-        app.logger.exception("OB55 JWT generation failed")
+        app.logger.exception("JWT generation failed")
         return jsonify({"error": "Token generation failed."}), 502
 
 
@@ -599,7 +836,7 @@ def get_responses():
     except (UpstreamRequestError, InvalidMajorLoginResponse):
         return jsonify({"error": "Upstream login response was invalid."}), 502
     except Exception:
-        app.logger.exception("OB55 compatibility request failed")
+        app.logger.exception("Compatibility request failed")
         return jsonify({"error": "Token generation failed."}), 502
 
 
@@ -634,7 +871,7 @@ def get_jwt_compatibility():
     except (UpstreamRequestError, InvalidMajorLoginResponse):
         return jsonify({"success": False, "message": "Upstream login response was invalid."}), 502
     except Exception:
-        app.logger.exception("OB55 compatibility request failed")
+        app.logger.exception("Compatibility request failed")
         return jsonify({"success": False, "message": "Token generation failed."}), 502
 
 
