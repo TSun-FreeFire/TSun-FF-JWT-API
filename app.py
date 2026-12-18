@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import ipaddress
 import logging
 import os
 import re
@@ -10,9 +11,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 import requests
-import urllib3
 import psycopg2
 from Crypto.Cipher import AES
 from flask import Flask, jsonify, render_template, request
@@ -23,7 +24,6 @@ import enzoxtsun_pb2
 
 load_dotenv()
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 class _RedactLogFilter(logging.Filter):
@@ -84,12 +84,28 @@ USERAGENT = os.environ.get(
     "USERAGENT",
     "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
 )
-BOOTSTRAP_VERSION = os.environ.get("BOOTSTRAP_VERSION", "1.135.2")
-BOOTSTRAP_RELEASE = os.environ.get("BOOTSTRAP_RELEASE", "OB55")
+BOOTSTRAP_VERSION = os.environ.get("BOOTSTRAP_VERSION", "1.135.4")
+BOOTSTRAP_RELEASE = os.environ.get("BOOTSTRAP_RELEASE", "OB56")
 FALLBACK_VERSION_CODE = os.environ.get("FALLBACK_VERSION_CODE", "2019121503")
 VERSION_INFO_URL = os.environ.get(
     "VERSION_INFO_URL", "https://version.ggwhitehawk.com/live/ver.php"
 )
+# The version response chooses the MajorLogin host, so it is only trusted
+# for known Garena login domains. Override with a comma-separated list of
+# host suffixes if Garena moves login to a new domain.
+ALLOWED_LOGIN_HOST_SUFFIXES = tuple(
+    suffix.strip().lower()
+    if suffix.strip().startswith(".")
+    else "." + suffix.strip().lower()
+    for suffix in os.environ.get(
+        "ALLOWED_LOGIN_HOST_SUFFIXES",
+        ".ppmainecoonghj.com,.ggpolarbear.com,.freefiremobile.com",
+    ).split(",")
+    if suffix.strip()
+)
+# Optional path to a CA bundle for upstream TLS. Verification stays on;
+# this only changes which CA is trusted, never disables it.
+UPSTREAM_CA_BUNDLE = os.environ.get("UPSTREAM_CA_BUNDLE") or None
 # Optional explicit overrides. When unset, the live version endpoint decides
 # the release version and MajorLogin server at request time.
 RELEASEVERSION = os.environ.get("RELEASEVERSION") or None
@@ -121,6 +137,34 @@ CACHE_ENABLED = os.environ.get("TOKEN_CACHE_ENABLED", "1").lower() not in {
 }
 
 
+def _validate_login_url(url: str, *, trusted_operator: bool = False) -> str:
+    """Only send login data/tokens to expected public HTTPS login hosts.
+
+    The MajorLogin host comes from the remote version response, so an
+    unrestricted value could point credentials at internal addresses.
+    Operator-set overrides (env/remote config) skip the domain allowlist
+    but must still be public HTTPS.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise UpstreamRequestError(f"Refusing non-HTTPS login URL: {url!r}")
+    if host == "localhost" or host.endswith(".local"):
+        raise UpstreamRequestError(f"Refusing local login host: {host}")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise UpstreamRequestError(f"Refusing non-public login host: {host}")
+    if not trusted_operator and not any(
+        host == suffix[1:] or host.endswith(suffix)
+        for suffix in ALLOWED_LOGIN_HOST_SUFFIXES
+    ):
+        raise UpstreamRequestError(f"Refusing unexpected login host: {host}")
+    return url.rstrip("/")
+
+
 class _UpstreamResponse:
     def __init__(self, response: "requests.Response") -> None:
         self.status_code = response.status_code
@@ -140,7 +184,6 @@ def _request_sync(
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
     data: bytes | None = None,
-    verify: bool = True,
     timeout: float = REQUEST_TIMEOUT,
 ) -> _UpstreamResponse:
     last_error: Exception | None = None
@@ -153,7 +196,8 @@ def _request_sync(
                 params=params,
                 json=json_body,
                 data=data,
-                verify=verify,
+                verify=UPSTREAM_CA_BUNDLE or True,
+                allow_redirects=False,
                 timeout=timeout,
             )
             return _UpstreamResponse(response)
@@ -533,7 +577,7 @@ async def _fetch_version_info() -> dict[str, str]:
         "X-Unity-Version": "2018.4.12f1",
     }
     response = await _request(
-        "GET", VERSION_INFO_URL, params=params, headers=headers, verify=False
+        "GET", VERSION_INFO_URL, params=params, headers=headers
     )
     if response.status_code != 200:
         raise UpstreamRequestError(
@@ -545,9 +589,12 @@ async def _fetch_version_info() -> dict[str, str]:
         raise UpstreamRequestError("Version info returned non-JSON") from exc
     if not isinstance(info, dict):
         raise UpstreamRequestError("Version info response was invalid")
-    server_url = MAJOR_LOGIN_URL or str(info.get("server_url") or "").rstrip("/")
-    if not server_url:
+    raw_server_url = MAJOR_LOGIN_URL or str(info.get("server_url") or "")
+    if not raw_server_url:
         raise UpstreamRequestError("Version info returned no server_url")
+    server_url = _validate_login_url(
+        raw_server_url, trusted_operator=bool(MAJOR_LOGIN_URL)
+    )
     version = {
         "client_version": str(info.get("remote_version") or BOOTSTRAP_VERSION),
         "release_version": RELEASEVERSION
@@ -582,6 +629,12 @@ async def _fetch_login_data_nickname(
     major_token: str | None,
     release_version: str,
 ) -> str | None:
+    if location:
+        try:
+            location = _validate_login_url(location)
+        except UpstreamRequestError:
+            app.logger.warning("Refusing unexpected GetLoginData host")
+            return None
     if not location or not major_token:
         return None
     headers = {
@@ -601,7 +654,6 @@ async def _fetch_login_data_nickname(
             f"{location.rstrip('/')}/GetLoginData",
             data=encrypted_data,
             headers=headers,
-            verify=False,
         )
         if response.status_code != 200:
             raise UpstreamRequestError(f"HTTP {response.status_code}")
@@ -671,7 +723,6 @@ async def send_major_login(
         try:
             response = await _request(
                 "POST", major_url, data=encrypted_data, headers=headers,
-                verify=False,
             )
         except UpstreamTimeoutError as exc:
             tried.append({"platform": platform, "status": 0, "error": "timeout"})

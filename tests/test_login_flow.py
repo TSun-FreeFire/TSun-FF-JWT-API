@@ -169,3 +169,49 @@ class LogRedactionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoginUrlValidationTests(unittest.TestCase):
+    def test_expected_https_hosts_accepted(self):
+        for url in (
+            "https://loginbp.ppmainecoonghj.com/",
+            "https://clientbp.ggpolarbear.com",
+            "https://client.ind.freefiremobile.com",
+        ):
+            self.assertEqual(
+                app_module._validate_login_url(url), url.rstrip("/")
+            )
+
+    def test_unexpected_and_internal_hosts_rejected(self):
+        for url in (
+            "http://loginbp.ppmainecoonghj.com",
+            "https://evil.example.com",
+            "https://loginbp.ppmainecoonghj.com.evil.example.com",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://localhost",
+            "https://metadata.google.internal",
+            "https://user:pass@loginbp.ppmainecoonghj.com",
+        ):
+            with self.assertRaises(app_module.UpstreamRequestError, msg=url):
+                app_module._validate_login_url(url)
+
+    def test_operator_override_skips_allowlist_but_not_safety(self):
+        self.assertEqual(
+            app_module._validate_login_url(
+                "https://login.example.com", trusted_operator=True
+            ),
+            "https://login.example.com",
+        )
+        with self.assertRaises(app_module.UpstreamRequestError):
+            app_module._validate_login_url(
+                "https://127.0.0.1", trusted_operator=True
+            )
+
+    def test_tls_verification_and_redirects(self):
+        source = open(app_module.__file__, encoding="utf-8").read()
+        self.assertNotIn("verify=False", source)
+        self.assertNotIn("disable_warnings", source)
+        self.assertIn("allow_redirects=False", source)
