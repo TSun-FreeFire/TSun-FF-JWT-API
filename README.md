@@ -178,7 +178,7 @@ More answers: **[Wiki — Troubleshooting & FAQ](https://github.com/TSun-FreeFir
 ## 🌍 Author
 </div>
 
-**Developed By:** [༯𝙎ค૯𝙀𝘿✘🫀](https://github.com/saeedx302)
+**Developed By:** [༯𝙎ค૯𝙀𝘿✘🫀](https://github.com/saeed-io)
 
 **Team:** [TSun FreeFire](https://github.com/TSun-FreeFire)
 
