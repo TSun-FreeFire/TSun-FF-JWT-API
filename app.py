@@ -67,7 +67,11 @@ class UpstreamRequestError(RuntimeError):
 
 
 class InvalidMajorLoginResponse(RuntimeError):
-    pass
+    def __init__(self, message: str = "", account_id: str | None = None,
+                 region: str | None = None):
+        super().__init__(message)
+        self.account_id = account_id
+        self.region = region
 
 
 class ProtectionBypassError(InvalidMajorLoginResponse):
@@ -78,8 +82,10 @@ class ProtectionBypassError(InvalidMajorLoginResponse):
     out the timer (about 7 days for fresh VM/emulator-created guests).
     """
 
-    def __init__(self, remaining_seconds: int | None, started_at: int | None):
-        super().__init__("Account is under Garena protection bypass period")
+    def __init__(self, remaining_seconds: int | None, started_at: int | None,
+                 account_id: str | None = None, region: str | None = None):
+        super().__init__("Account is under Garena protection bypass period",
+                         account_id=account_id, region=region)
         self.remaining_seconds = remaining_seconds
         self.started_at = started_at
 
@@ -758,6 +764,30 @@ def _wire_fields(content: bytes) -> dict[int, list[Any]]:
     return fields
 
 
+def _partial_major_login_info(content: bytes) -> tuple[str | None, str | None]:
+    """Best-effort account_id/region from a tokenless MajorLogin body."""
+    if len(content) > 8192:
+        return None, None
+    for offset in (64, 0, 8, 16, 32, 48, 56, 72, 80, 96, 112, 128):
+        if offset >= len(content):
+            continue
+        try:
+            top = _wire_fields(content[offset:])
+        except ValueError:
+            continue
+        account_id = next(
+            (str(v) for v in top.get(1, []) if isinstance(v, int) and v > 0), None
+        )
+        region = next(
+            (v.decode("utf-8", "ignore") for v in top.get(2, [])
+             if isinstance(v, bytes) and 1 < len(v) <= 8),
+            None,
+        )
+        if account_id or region:
+            return account_id, region or None
+    return None, None
+
+
 def _protection_bypass_error(content: bytes) -> ProtectionBypassError | None:
     """Detect the field-13 "Protection Bypass" MajorLogin response."""
     # Protection bodies are ~101 bytes; never scan large login replies.
@@ -781,7 +811,8 @@ def _protection_bypass_error(content: bytes) -> ProtectionBypassError | None:
                 started = next(
                     (v for v in inner.get(3, []) if isinstance(v, int)), None
                 )
-                return ProtectionBypassError(remaining, started)
+                account_id, region = _partial_major_login_info(content)
+                return ProtectionBypassError(remaining, started, account_id, region)
         except ValueError:
             continue
     return None
@@ -794,6 +825,8 @@ async def send_major_login(
     major_url = f"{version['server_url']}/MajorLogin"
     host = major_url.split("://", 1)[1].split("/", 1)[0]
     tried: list[dict[str, Any]] = []
+    partial_account_id: str | None = None
+    partial_region: str | None = None
 
     for platform in _platform_order(preferred_platform):
         encrypted_data = aes_encrypt(
@@ -835,6 +868,9 @@ async def send_major_login(
         )
         if response.status_code != 200 or not content:
             continue
+        found_id, found_region = _partial_major_login_info(content)
+        partial_account_id = partial_account_id or found_id
+        partial_region = partial_region or found_region
         protection = _protection_bypass_error(content)
         if protection is not None:
             # Account-level timer: other platforms return the same body.
@@ -855,7 +891,10 @@ async def send_major_login(
         return result
 
     app.logger.warning("MajorLogin failed on every platform: %s", tried)
-    raise InvalidMajorLoginResponse("No platform returned a valid JWT")
+    raise InvalidMajorLoginResponse(
+        "No platform returned a valid JWT",
+        account_id=partial_account_id, region=partial_region,
+    )
 
 
 def _normalize_result(
@@ -883,19 +922,68 @@ def _normalize_result(
     }
 
 
+BANCHECK_API_URL = os.environ.get(
+    "BANCHECK_API_URL", "https://bancheck.tsunstudio.me/bancheck"
+)
+
+
+async def _failed_token_response(exc: InvalidMajorLoginResponse) -> dict[str, Any]:
+    """Tokenless-login shape: bancheck decides banned vs platform rejected."""
+    account_id = exc.account_id
+    nickname = None
+    level = None
+    region = exc.region
+    banned = False
+    if account_id:
+        try:
+            response = await _request(
+                "GET", BANCHECK_API_URL,
+                params={"uid": account_id}, timeout=20.0,
+            )
+            data = response.json() if response.status_code == 200 else {}
+            if isinstance(data, dict):
+                nickname = data.get("nickname") or None
+                level = data.get("AccountLevel")
+                region = data.get("region") or region
+                banned = data.get("is_banned") is True or str(
+                    data.get("status") or ""
+                ).upper() == "BANNED"
+        except Exception:
+            app.logger.warning("Bancheck lookup failed for failed login")
+    return {
+        "success": False,
+        "account_id": account_id,
+        "nickname": nickname,
+        "region": region,
+        "level": level,
+        "token": None,
+        "decoded": {},
+        "note": (
+            "Token generation failed — account banned" if banned
+            else "Token generation failed — platform rejected"
+        ),
+    }
+
+
 async def generate_from_credentials(uid: str, password: str) -> dict[str, Any]:
     grant = await get_access_token(uid, password)
-    result = await send_major_login(
-        grant["open_id"], grant["access_token"], grant["platform"]
-    )
+    try:
+        result = await send_major_login(
+            grant["open_id"], grant["access_token"], grant["platform"]
+        )
+    except InvalidMajorLoginResponse as exc:
+        return await _failed_token_response(exc)
     return _normalize_result(result, grant["access_token"], grant["uid"])
 
 
 async def generate_from_access_token(access_token: str) -> dict[str, Any]:
     token_data = await inspect_access_token(access_token)
-    result = await send_major_login(
-        token_data["open_id"], access_token, token_data["platform"]
-    )
+    try:
+        result = await send_major_login(
+            token_data["open_id"], access_token, token_data["platform"]
+        )
+    except InvalidMajorLoginResponse as exc:
+        return await _failed_token_response(exc)
     return _normalize_result(result, access_token, token_data["uid"])
 
 
@@ -1026,6 +1114,8 @@ def get_jwt_compatibility():
         ), 400
     try:
         response = _token_response(access_token, uid, password)
+        if response.get("success") is False:
+            return jsonify(response)
         if not response.get("token"):
             return jsonify(
                 {"success": False, "message": "unregistered or banned account."}
