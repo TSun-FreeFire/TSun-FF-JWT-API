@@ -949,8 +949,8 @@ async def _failed_token_response(exc: InvalidMajorLoginResponse) -> dict[str, An
                     data.get("status") or ""
                 ).upper() == "BANNED"
         except Exception:
-            app.logger.warning("Bancheck lookup failed for failed login")
-    return {
+            app.logger.exception("Bancheck lookup failed for failed login")
+    result = {
         "success": False,
         "account_id": account_id,
         "nickname": nickname,
@@ -963,6 +963,10 @@ async def _failed_token_response(exc: InvalidMajorLoginResponse) -> dict[str, An
             else "Token generation failed — platform rejected"
         ),
     }
+    if isinstance(exc, ProtectionBypassError):
+        result["protection_remaining_seconds"] = exc.remaining_seconds
+        result["protection_until"] = exc.protection_until
+    return result
 
 
 async def generate_from_credentials(uid: str, password: str) -> dict[str, Any]:
@@ -1043,7 +1047,11 @@ def auth_route(apikey: str) -> Any:
         return jsonify({"error": "Missing uid/password or access_token."}), 400
 
     try:
-        return jsonify(_token_response(access_token, uid, password))
+        response = _token_response(access_token, uid, password)
+        if response.get("success") is False:
+            status = 403 if "protection_remaining_seconds" in response else 502
+            return jsonify(response), status
+        return jsonify(response)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except ProtectionBypassError as exc:
@@ -1076,6 +1084,9 @@ def get_responses():
         return jsonify({"error": "Provide access_token or uid/password, not both."}), 400
     try:
         response = _token_response(access_token, uid, password)
+        if response.get("success") is False:
+            status = 403 if "protection_remaining_seconds" in response else 502
+            return jsonify(response), status
         return jsonify(response)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1115,7 +1126,8 @@ def get_jwt_compatibility():
     try:
         response = _token_response(access_token, uid, password)
         if response.get("success") is False:
-            return jsonify(response)
+            status = 403 if "protection_remaining_seconds" in response else 502
+            return jsonify(response), status
         if not response.get("token"):
             return jsonify(
                 {"success": False, "message": "unregistered or banned account."}

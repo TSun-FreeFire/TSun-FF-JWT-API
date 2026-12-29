@@ -284,6 +284,14 @@ class LoginUrlValidationTests(unittest.TestCase):
             "note": "Token generation failed — account banned",
         })
 
+    def test_failed_token_response_keeps_protection_timer(self):
+        import asyncio
+        result = asyncio.run(app_module._failed_token_response(
+            app_module.ProtectionBypassError(604049, None)
+        ))
+        self.assertEqual(result["protection_remaining_seconds"], 604049)
+        self.assertIsNotNone(result["protection_until"])
+
     def test_failed_token_response_platform_rejected(self):
         import asyncio
         result = asyncio.run(app_module._failed_token_response(
