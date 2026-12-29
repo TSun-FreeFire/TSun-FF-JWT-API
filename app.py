@@ -85,9 +85,14 @@ class ProtectionBypassError(InvalidMajorLoginResponse):
 
     @property
     def protection_until(self) -> str | None:
-        if self.remaining_seconds is None:
+        # Upstream value is untrusted; an oversized timer must not turn the
+        # intended 403 into an OverflowError 500.
+        if self.remaining_seconds is None or not 0 <= self.remaining_seconds <= 315576000:
             return None
-        until = datetime.now(timezone.utc) + timedelta(seconds=self.remaining_seconds)
+        try:
+            until = datetime.now(timezone.utc) + timedelta(seconds=self.remaining_seconds)
+        except OverflowError:
+            return None
         return until.isoformat()
 
 
@@ -755,6 +760,9 @@ def _wire_fields(content: bytes) -> dict[int, list[Any]]:
 
 def _protection_bypass_error(content: bytes) -> ProtectionBypassError | None:
     """Detect the field-13 "Protection Bypass" MajorLogin response."""
+    # Protection bodies are ~101 bytes; never scan large login replies.
+    if len(content) > 2048 or b"Protection Bypass" not in content:
+        return None
     for offset in (64, 0, 8, 16, 32, 48, 56, 72, 80, 96, 112, 128):
         if offset >= len(content):
             continue
