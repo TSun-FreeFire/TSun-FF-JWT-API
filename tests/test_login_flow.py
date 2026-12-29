@@ -167,8 +167,6 @@ class LogRedactionTests(unittest.TestCase):
         self.assertIn("password=<redacted>", message)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class LoginUrlValidationTests(unittest.TestCase):
@@ -215,3 +213,33 @@ class LoginUrlValidationTests(unittest.TestCase):
         self.assertNotIn("verify=False", source)
         self.assertNotIn("disable_warnings", source)
         self.assertIn("allow_redirects=False", source)
+
+
+    def test_protection_bypass_response_is_detected(self):
+        # Issue #10 sample: 64-byte transport prefix + field-13 message.
+        body = bytes(64) + bytes.fromhex(
+            "6a1f08011091ef2418faa2bdd906221150726f74656374696f6e"
+            "204279706173737a020801"
+        )
+        self.assertEqual(len(body), 101)
+        error = app_module._protection_bypass_error(body)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.remaining_seconds, 604049)
+        self.assertEqual(error.started_at, 1798263162)
+        self.assertIsNotNone(error.protection_until)
+
+    def test_oversized_protection_timer_does_not_overflow(self):
+        error = app_module.ProtectionBypassError(2**64 - 1, None)
+        self.assertIsNone(error.protection_until)
+
+    def test_large_response_is_not_scanned_for_protection(self):
+        body = bytes(64) + b"Protection Bypass" + bytes(4096)
+        self.assertIsNone(app_module._protection_bypass_error(body))
+
+    def test_normal_response_is_not_protection_bypass(self):
+        self.assertIsNone(app_module._protection_bypass_error(b""))
+        self.assertIsNone(app_module._protection_bypass_error(bytes(64) + b"\x08\x01"))
+
+
+if __name__ == "__main__":
+    unittest.main()
