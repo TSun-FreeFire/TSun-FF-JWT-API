@@ -241,5 +241,68 @@ class LoginUrlValidationTests(unittest.TestCase):
         self.assertIsNone(app_module._protection_bypass_error(bytes(64) + b"\x08\x01"))
 
 
+    def test_partial_major_login_info(self):
+        message = enzoxtsun_pb2.MajorLoginRes()
+        message.account_id = 19432709708
+        message.region = "IND"
+        body = bytes(64) + message.SerializeToString()
+        self.assertEqual(
+            app_module._partial_major_login_info(body),
+            ("19432709708", "IND"),
+        )
+
+    def test_failed_token_response_banned(self):
+        import asyncio
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "nickname": "arpit", "AccountLevel": 2, "region": "IND",
+                    "status": "BANNED", "is_banned": True,
+                }
+
+        async def fake_request(method, url, **kwargs):
+            self.assertEqual(kwargs["params"], {"uid": "19432709708"})
+            return FakeResponse()
+
+        original = app_module._request
+        app_module._request = fake_request
+        try:
+            result = asyncio.run(app_module._failed_token_response(
+                app_module.InvalidMajorLoginResponse(
+                    "no token", account_id="19432709708", region="IND"
+                )
+            ))
+        finally:
+            app_module._request = original
+        self.assertEqual(result, {
+            "success": False, "account_id": "19432709708",
+            "nickname": "arpit", "region": "IND", "level": 2,
+            "token": None, "decoded": {},
+            "note": "Token generation failed — account banned",
+        })
+
+    def test_failed_token_response_keeps_protection_timer(self):
+        import asyncio
+        result = asyncio.run(app_module._failed_token_response(
+            app_module.ProtectionBypassError(604049, None)
+        ))
+        self.assertEqual(result["protection_remaining_seconds"], 604049)
+        self.assertIsNotNone(result["protection_until"])
+
+    def test_failed_token_response_platform_rejected(self):
+        import asyncio
+        result = asyncio.run(app_module._failed_token_response(
+            app_module.InvalidMajorLoginResponse("no token")
+        ))
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["token"])
+        self.assertEqual(
+            result["note"], "Token generation failed — platform rejected"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
