@@ -70,6 +70,27 @@ class InvalidMajorLoginResponse(RuntimeError):
     pass
 
 
+class ProtectionBypassError(InvalidMajorLoginResponse):
+    """Garena put this account in a timed protection-bypass period.
+
+    MajorLogin answers HTTP 200 with a small field-13 message instead of a
+    JWT. Retrying other platforms cannot change it; the account has to wait
+    out the timer (about 7 days for fresh VM/emulator-created guests).
+    """
+
+    def __init__(self, remaining_seconds: int | None, started_at: int | None):
+        super().__init__("Account is under Garena protection bypass period")
+        self.remaining_seconds = remaining_seconds
+        self.started_at = started_at
+
+    @property
+    def protection_until(self) -> str | None:
+        if self.remaining_seconds is None:
+            return None
+        until = datetime.now(timezone.utc) + timedelta(seconds=self.remaining_seconds)
+        return until.isoformat()
+
+
 # === Configuration ===
 # Upstream protocol values from the verified working login flow.
 # The public API stays Saeed's: same routes, saeed_ API keys, and the old
@@ -689,6 +710,75 @@ def _parse_major_login_response(content: bytes) -> dict[str, Any]:
     raise InvalidMajorLoginResponse
 
 
+def _read_varint(content: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while pos < len(content):
+        byte = content[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+        if shift > 63:
+            break
+    raise ValueError("truncated varint")
+
+
+def _wire_fields(content: bytes) -> dict[int, list[Any]]:
+    fields: dict[int, list[Any]] = {}
+    pos = 0
+    while pos < len(content):
+        tag, pos = _read_varint(content, pos)
+        number, wire_type = tag >> 3, tag & 7
+        if number == 0:
+            raise ValueError("invalid field number")
+        if wire_type == 0:
+            value, pos = _read_varint(content, pos)
+        elif wire_type == 2:
+            length, pos = _read_varint(content, pos)
+            value = content[pos:pos + length]
+            if len(value) != length:
+                raise ValueError("truncated field")
+            pos += length
+        elif wire_type == 1:
+            value = content[pos:pos + 8]
+            pos += 8
+        elif wire_type == 5:
+            value = content[pos:pos + 4]
+            pos += 4
+        else:
+            raise ValueError("unsupported wire type")
+        fields.setdefault(number, []).append(value)
+    return fields
+
+
+def _protection_bypass_error(content: bytes) -> ProtectionBypassError | None:
+    """Detect the field-13 "Protection Bypass" MajorLogin response."""
+    for offset in (64, 0, 8, 16, 32, 48, 56, 72, 80, 96, 112, 128):
+        if offset >= len(content):
+            continue
+        try:
+            top = _wire_fields(content[offset:])
+            for raw in top.get(13, []):
+                if not isinstance(raw, bytes):
+                    continue
+                inner = _wire_fields(raw)
+                labels = [v for v in inner.get(4, []) if isinstance(v, bytes)]
+                if b"Protection Bypass" not in labels:
+                    continue
+                remaining = next(
+                    (v for v in inner.get(2, []) if isinstance(v, int)), None
+                )
+                started = next(
+                    (v for v in inner.get(3, []) if isinstance(v, int)), None
+                )
+                return ProtectionBypassError(remaining, started)
+        except ValueError:
+            continue
+    return None
+
+
 async def send_major_login(
     open_id: str, access_token: str, preferred_platform: int = 4
 ) -> dict[str, Any]:
@@ -737,6 +827,10 @@ async def send_major_login(
         )
         if response.status_code != 200 or not content:
             continue
+        protection = _protection_bypass_error(content)
+        if protection is not None:
+            # Account-level timer: other platforms return the same body.
+            raise protection
         try:
             result = _parse_major_login_response(content)
         except InvalidMajorLoginResponse:
@@ -856,6 +950,13 @@ def auth_route(apikey: str) -> Any:
         return jsonify(_token_response(access_token, uid, password))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except ProtectionBypassError as exc:
+        return jsonify({
+            "error": "Account is under Garena protection bypass period. "
+                     "MajorLogin will not issue a JWT until the timer ends.",
+            "protection_remaining_seconds": exc.remaining_seconds,
+            "protection_until": exc.protection_until,
+        }), 403
     except UpstreamTimeoutError:
         app.logger.warning("JWT generation timed out")
         return jsonify({"error": "Upstream service timed out."}), 504
@@ -882,6 +983,13 @@ def get_responses():
         return jsonify(response)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except ProtectionBypassError as exc:
+        return jsonify({
+            "error": "Account is under Garena protection bypass period. "
+                     "MajorLogin will not issue a JWT until the timer ends.",
+            "protection_remaining_seconds": exc.remaining_seconds,
+            "protection_until": exc.protection_until,
+        }), 403
     except UpstreamTimeoutError:
         return jsonify({"error": "Upstream service timed out."}), 504
     except (UpstreamRequestError, InvalidMajorLoginResponse):
@@ -917,6 +1025,14 @@ def get_jwt_compatibility():
         return jsonify({"success": True, "BearerAuth": response["token"]})
     except ValueError:
         return jsonify({"success": False, "error": "INVALID_TOKEN"}), 400
+    except ProtectionBypassError as exc:
+        return jsonify({
+            "success": False,
+            "message": "Account is under Garena protection bypass period. "
+                       "MajorLogin will not issue a JWT until the timer ends.",
+            "protection_remaining_seconds": exc.remaining_seconds,
+            "protection_until": exc.protection_until,
+        }), 403
     except UpstreamTimeoutError:
         return jsonify({"success": False, "message": "Upstream service timed out."}), 504
     except (UpstreamRequestError, InvalidMajorLoginResponse):
