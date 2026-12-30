@@ -345,6 +345,17 @@ def _initialize_database() -> None:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS account_map (
+                    guest_uid TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    nickname TEXT,
+                    region TEXT,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
         conn.commit()
     finally:
         conn.close()
@@ -922,17 +933,75 @@ def _normalize_result(
     }
 
 
+def _remember_account(guest_uid: str | None, account_id: str | None,
+                      nickname: str | None, region: str | None) -> None:
+    """Cache guest uid -> account_id so tokenless logins can still bancheck.
+
+    Protection-bypass MajorLogin bodies carry no account_id at all, so the
+    only way to name the account later is remembering it from a login that
+    succeeded.
+    """
+    if not guest_uid or not account_id:
+        return
+    try:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO account_map (guest_uid, account_id, nickname, region)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (guest_uid) DO UPDATE SET
+                        account_id = EXCLUDED.account_id,
+                        nickname = EXCLUDED.nickname,
+                        region = EXCLUDED.region,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (str(guest_uid), str(account_id), nickname, region),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        app.logger.warning("Account map save failed")
+
+
+def _lookup_account(guest_uid: str | None) -> dict[str, Any]:
+    if not guest_uid:
+        return {}
+    try:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT account_id, nickname, region FROM account_map "
+                    "WHERE guest_uid = %s",
+                    (str(guest_uid),),
+                )
+                row = cur.fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        app.logger.warning("Account map lookup failed")
+        return {}
+    if not row:
+        return {}
+    return {"account_id": row[0], "nickname": row[1], "region": row[2]}
+
+
 BANCHECK_API_URL = os.environ.get(
     "BANCHECK_API_URL", "https://bancheck.tsunstudio.me/bancheck"
 )
 
 
-async def _failed_token_response(exc: InvalidMajorLoginResponse) -> dict[str, Any]:
+async def _failed_token_response(exc: InvalidMajorLoginResponse,
+                                 guest_uid: str | None = None) -> dict[str, Any]:
     """Tokenless-login shape: bancheck decides banned vs platform rejected."""
-    account_id = exc.account_id
-    nickname = None
+    known = _lookup_account(guest_uid) if not exc.account_id else {}
+    account_id = exc.account_id or known.get("account_id")
+    nickname = known.get("nickname")
     level = None
-    region = exc.region
+    region = exc.region or known.get("region")
     banned = False
     if account_id:
         try:
@@ -942,7 +1011,7 @@ async def _failed_token_response(exc: InvalidMajorLoginResponse) -> dict[str, An
             )
             data = response.json() if response.status_code == 200 else {}
             if isinstance(data, dict):
-                nickname = data.get("nickname") or None
+                nickname = data.get("nickname") or nickname
                 level = data.get("AccountLevel")
                 region = data.get("region") or region
                 banned = data.get("is_banned") is True or str(
@@ -976,7 +1045,9 @@ async def generate_from_credentials(uid: str, password: str) -> dict[str, Any]:
             grant["open_id"], grant["access_token"], grant["platform"]
         )
     except InvalidMajorLoginResponse as exc:
-        return await _failed_token_response(exc)
+        return await _failed_token_response(exc, grant["uid"])
+    _remember_account(grant["uid"], result.get("account_id"),
+                      result.get("name"), result.get("region"))
     return _normalize_result(result, grant["access_token"], grant["uid"])
 
 
@@ -987,7 +1058,9 @@ async def generate_from_access_token(access_token: str) -> dict[str, Any]:
             token_data["open_id"], access_token, token_data["platform"]
         )
     except InvalidMajorLoginResponse as exc:
-        return await _failed_token_response(exc)
+        return await _failed_token_response(exc, token_data["uid"])
+    _remember_account(token_data["uid"], result.get("account_id"),
+                      result.get("name"), result.get("region"))
     return _normalize_result(result, access_token, token_data["uid"])
 
 

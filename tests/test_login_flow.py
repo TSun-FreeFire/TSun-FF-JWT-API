@@ -292,6 +292,37 @@ class LoginUrlValidationTests(unittest.TestCase):
         self.assertEqual(result["protection_remaining_seconds"], 604049)
         self.assertIsNotNone(result["protection_until"])
 
+    def test_failed_token_response_uses_remembered_account(self):
+        import asyncio
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {"nickname": "arpit", "AccountLevel": 2,
+                        "region": "IND", "status": "BANNED", "is_banned": True}
+
+        async def fake_request(method, url, **kwargs):
+            return FakeResponse()
+
+        original_request = app_module._request
+        original_lookup = app_module._lookup_account
+        app_module._request = fake_request
+        app_module._lookup_account = lambda uid: {
+            "account_id": "19432709708", "nickname": "arpit", "region": "IND",
+        }
+        try:
+            result = asyncio.run(app_module._failed_token_response(
+                app_module.ProtectionBypassError(None, None), "8568955200"
+            ))
+        finally:
+            app_module._request = original_request
+            app_module._lookup_account = original_lookup
+        self.assertEqual(result["account_id"], "19432709708")
+        self.assertEqual(result["nickname"], "arpit")
+        self.assertEqual(result["level"], 2)
+        self.assertIn("account banned", result["note"])
+
     def test_failed_token_response_platform_rejected(self):
         import asyncio
         result = asyncio.run(app_module._failed_token_response(
